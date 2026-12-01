@@ -163,20 +163,55 @@ class VirtualDisplay:
             # VIRTUAL1 not available — fall back to Xvfb
             return self._start_xvfb_only()
 
+    def _find_free_display(self) -> int:
+        """Find a display number that has no lock file and no running Xvfb."""
+        for n in range(10, 100):
+            lock = Path(f"/tmp/.X{n}-lock")
+            if not lock.exists():
+                return n
+            # Lock exists — check if the PID inside is still alive
+            try:
+                pid = int(lock.read_text().strip())
+                os.kill(pid, 0)   # raises if dead
+            except (ValueError, ProcessLookupError, PermissionError):
+                # Stale lock — remove it
+                try:
+                    lock.unlink()
+                    sock = Path(f"/tmp/.X11-unix/X{n}")
+                    if sock.exists():
+                        sock.unlink()
+                    return n
+                except Exception:
+                    continue
+        return 50  # fallback
+
     def _start_xvfb_only(self) -> tuple[bool, str]:
         """
         Wayland / fallback path: Xvfb virtual framebuffer.
         Stream works, but mouse does NOT cross over natively.
         """
         try:
-            self._xvfb_proc = subprocess.Popen([
-                "Xvfb", f":{self.display_num}",
-                "-screen", "0", f"{self.width}x{self.height}x24",
-                "-ac"
-            ])
-            time.sleep(0.8)
+            self.display_num = self._find_free_display()
+            self._xvfb_proc = subprocess.Popen(
+                ["Xvfb", f":{self.display_num}",
+                 "-screen", "0", f"{self.width}x{self.height}x24",
+                 "-ac"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE
+            )
+            # Wait up to 3s for Xvfb to be ready
+            for _ in range(30):
+                time.sleep(0.1)
+                if self._xvfb_proc.poll() is not None:
+                    err = self._xvfb_proc.stderr.read().decode(errors="replace").strip()
+                    return False, f"Xvfb failed to start (display :{self.display_num}): {err}"
+                if Path(f"/tmp/.X11-unix/X{self.display_num}").exists():
+                    break  # socket is up — ready
+
             if self._xvfb_proc.poll() is not None:
-                return False, "Xvfb failed to start"
+                err = self._xvfb_proc.stderr.read().decode(errors="replace").strip()
+                return False, f"Xvfb exited: {err}"
+
             self._x_offset = 0
             self._y_offset = 0
             self.active = True
@@ -202,10 +237,10 @@ class VirtualDisplay:
 
     @property
     def capture_display(self) -> str:
-        """The DISPLAY string ffmpeg should capture from."""
+        """The display+offset string for ffmpeg -i argument."""
         if get_session_type() == "x11":
             return f":0+{self._x_offset},{self._y_offset}"
-        return f":{self.display_num}"
+        return f":{self.display_num}+0,0"
 
     @property
     def capture_size(self) -> str:
@@ -239,8 +274,7 @@ class MJPEGStream:
 
         # Start ffmpeg → pipe raw MJPEG frames
         env = os.environ.copy()
-        if get_session_type() != "x11":
-            env["DISPLAY"] = f":{self.vd.display_num}"
+        env["DISPLAY"] = f":{self.vd.display_num}" if get_session_type() != "x11" else ":0"
 
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
