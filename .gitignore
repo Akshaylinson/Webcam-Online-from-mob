@@ -2,3 +2,12 @@
 scrcpy
 adb
 scrcpy-server
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Recordings and screenshots (user-generated)
+scrcpy-recordings/
+scrcpy-screenshots/
