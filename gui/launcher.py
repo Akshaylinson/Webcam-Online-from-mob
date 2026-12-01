@@ -343,29 +343,59 @@ class WebcamTab(QWidget):
 
         form = QFormLayout()
         self.device_combo = DeviceCombo()
+
         self.v4l2_combo = QComboBox()
         self.v4l2_combo.addItems(webcam.list_v4l2_devices() or ["/dev/video0"])
+
         self.camera_combo = QComboBox()
         self.camera_combo.addItems(["back", "front"])
+
+        # camera ID — leave blank to use facing, or enter 0/1/2 explicitly
+        self.camera_id_input = QLineEdit()
+        self.camera_id_input.setPlaceholderText("leave blank to use facing above")
+
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItems(["h264", "h265", "av1"])
+
+        self.size_combo = QComboBox()
+        self.size_combo.addItems(["1280", "1920", "720", "480"])
+        self.size_combo.setEditable(True)
+
+        self.bitrate_combo = QComboBox()
+        self.bitrate_combo.addItems(["2M", "4M", "8M", "1M"])
+        self.bitrate_combo.setEditable(True)
+
         form.addRow("Device:", self.device_combo)
         form.addRow("v4l2 Sink:", self.v4l2_combo)
-        form.addRow("Camera:", self.camera_combo)
+        form.addRow("Camera Facing:", self.camera_combo)
+        form.addRow("Camera ID (override):", self.camera_id_input)
+        form.addRow("Video Codec:", self.codec_combo)
+        form.addRow("Max Size (px):", self.size_combo)
+        form.addRow("Bitrate:", self.bitrate_combo)
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
-        btn_load  = QPushButton("⚙ Load v4l2loopback")
-        btn_start = QPushButton("▶ Start Webcam")
-        btn_stop  = QPushButton("⏹ Stop Webcam")
+        btn_load      = QPushButton("⚙ Load v4l2loopback")
+        btn_list_cams = QPushButton("🔍 List Cameras")
+        btn_start     = QPushButton("▶ Start Webcam")
+        btn_stop      = QPushButton("⏹ Stop Webcam")
         btn_load.clicked.connect(self._load_module)
+        btn_list_cams.clicked.connect(self._list_cameras)
         btn_start.clicked.connect(self._start)
         btn_stop.clicked.connect(self._stop)
-        btn_row.addWidget(btn_load)
-        btn_row.addWidget(btn_start)
-        btn_row.addWidget(btn_stop)
+        for b in [btn_load, btn_list_cams, btn_start, btn_stop]:
+            btn_row.addWidget(b)
         layout.addLayout(btn_row)
 
         self.status = QLabel("")
         layout.addWidget(self.status)
+
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Monospace", 9))
+        self.log.setMaximumHeight(120)
+        layout.addWidget(self.log)
+
         self._proc = None
 
     def on_devices_updated(self, devices: list):
@@ -377,6 +407,16 @@ class WebcamTab(QWidget):
         self.v4l2_combo.clear()
         self.v4l2_combo.addItems(webcam.list_v4l2_devices() or ["/dev/video0"])
 
+    def _list_cameras(self):
+        serial = self.device_combo.selected_serial()
+        if not serial:
+            self.status.setText("Select a device first")
+            return
+        self.status.setText("Querying cameras…")
+        out = webcam.list_cameras(serial)
+        self.log.setPlainText(out)
+        self.status.setText("Done — see camera IDs below, enter one in Camera ID field")
+
     def _start(self):
         serial = self.device_combo.selected_serial()
         if not serial:
@@ -386,8 +426,17 @@ class WebcamTab(QWidget):
             serial,
             v4l2_sink=self.v4l2_combo.currentText(),
             camera=self.camera_combo.currentText(),
+            camera_id=self.camera_id_input.text().strip(),
+            codec=self.codec_combo.currentText(),
+            max_size=self.size_combo.currentText(),
+            bitrate=self.bitrate_combo.currentText(),
         )
-        self.status.setText(f"Streaming {self.camera_combo.currentText()} camera → {self.v4l2_combo.currentText()}")
+        self.status.setText(
+            f"Streaming → {self.v4l2_combo.currentText()}  "
+            f"[codec={self.codec_combo.currentText()} "
+            f"size={self.size_combo.currentText()} "
+            f"bitrate={self.bitrate_combo.currentText()}]"
+        )
 
     def _stop(self):
         if self._proc and self._proc.poll() is None:
