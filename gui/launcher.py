@@ -718,6 +718,10 @@ class SecondScreenWorker(QThread):
                 self.finished.emit(False, url_or_err)
                 return
             ss._stream = stream
+            wm_ok, wm_msg = ss.start_window_manager(vd.display_num)
+            self.log_line.emit(f"      WM: {wm_msg}")
+            ss.set_background(vd.display_num)
+            self.log_line.emit("      Background set")
             self.log_line.emit("Stream running -- open the URL on your phone in Chrome")
             self.finished.emit(True, url_or_err)
         except Exception:
@@ -845,6 +849,55 @@ class SecondScreenTab(QWidget):
         self._current_url = ""
         self._worker = None
 
+        # -- App Launcher --------------------------------------------------
+        app_box = QGroupBox("Launch App on Second Screen")
+        app_layout = QVBoxLayout(app_box)
+
+        app_info = QLabel(
+            "Once the second screen is running, launch any app directly into it. "
+            "It will appear on your phone screen."
+        )
+        app_info.setWordWrap(True)
+        app_layout.addWidget(app_info)
+
+        preset_row = QHBoxLayout()
+        self.app_combo = QComboBox()
+        self.app_combo.addItems([
+            "Google Chrome",
+            "Firefox",
+            "Files (Nautilus)",
+            "Text Editor (gedit)",
+            "Terminal (xterm)",
+            "Calculator",
+            "Custom command...",
+        ])
+        self._app_cmds = [
+            ["google-chrome", "--new-window", "--window-size=1080,1920"],
+            ["firefox", "--new-window"],
+            ["nautilus", "--no-desktop"],
+            ["gedit"],
+            ["xterm"],
+            ["gnome-calculator"],
+            None,  # custom
+        ]
+        self.app_combo.currentIndexChanged.connect(self._on_app_selected)
+        preset_row.addWidget(QLabel("App:"))
+        preset_row.addWidget(self.app_combo, stretch=1)
+        app_layout.addLayout(preset_row)
+
+        custom_row = QHBoxLayout()
+        self.custom_cmd_input = QLineEdit()
+        self.custom_cmd_input.setPlaceholderText("e.g. code --new-window")
+        self.custom_cmd_input.setVisible(False)
+        custom_row.addWidget(self.custom_cmd_input)
+        app_layout.addLayout(custom_row)
+
+        btn_launch_app = QPushButton("Launch App on Phone Screen")
+        btn_launch_app.clicked.connect(self._launch_app)
+        app_layout.addWidget(btn_launch_app)
+
+        layout.addWidget(app_box)
+
     def on_devices_updated(self, devices: list):
         self.device_combo.populate(devices)
 
@@ -898,6 +951,26 @@ class SecondScreenTab(QWidget):
         self.btn_stop.setEnabled(False)
         self._refresh_displays()
         self._log("Stopped.")
+
+    def _on_app_selected(self, index: int):
+        self.custom_cmd_input.setVisible(index == len(self._app_cmds) - 1)
+
+    def _launch_app(self):
+        dn = secondscreen.get_display_num()
+        if dn is None:
+            self._log("Second screen is not running -- start it first")
+            return
+        idx = self.app_combo.currentIndex()
+        cmd = self._app_cmds[idx]
+        if cmd is None:
+            raw = self.custom_cmd_input.text().strip()
+            if not raw:
+                self._log("Enter a custom command first")
+                return
+            cmd = raw.split()
+        self._log(f"Launching {cmd[0]} on display :{dn}...")
+        secondscreen.launch_app_in_display(dn, cmd)
+        self._log(f"  -> {' '.join(cmd)} launched")
 
     def _copy_url(self):
         QApplication.clipboard().setText(self._current_url)

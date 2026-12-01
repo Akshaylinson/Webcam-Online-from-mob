@@ -398,6 +398,62 @@ class MJPEGStream:
             self._server.shutdown()
 
 
+# ── window manager + app launcher ────────────────────────────────────────────
+
+_wm_proc: subprocess.Popen | None = None
+_app_procs: list[subprocess.Popen] = []
+
+
+def _display_env(display_num: int) -> dict:
+    env = os.environ.copy()
+    env["DISPLAY"] = f":{display_num}"
+    return env
+
+
+def start_window_manager(display_num: int) -> tuple[bool, str]:
+    """Start openbox (or fallback) inside the virtual display."""
+    global _wm_proc
+    # Try openbox first, then fluxbox, then twm
+    for wm in ["openbox", "fluxbox", "twm", "fvwm"]:
+        if subprocess.run(["which", wm], capture_output=True).returncode == 0:
+            _wm_proc = subprocess.Popen(
+                [wm], env=_display_env(display_num),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            time.sleep(0.5)
+            if _wm_proc.poll() is None:
+                return True, f"{wm} started on :{display_num}"
+    return False, "No window manager found. Run: sudo apt install openbox"
+
+
+def launch_app_in_display(display_num: int, cmd: list[str]) -> subprocess.Popen:
+    """Launch any app inside the virtual display."""
+    proc = subprocess.Popen(
+        cmd, env=_display_env(display_num),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    _app_procs.append(proc)
+    return proc
+
+
+def set_background(display_num: int, color: str = "#1a1a2e"):
+    """Fill the virtual display background with a solid color using xdotool/xsetroot."""
+    env = _display_env(display_num)
+    subprocess.run(["xsetroot", "-solid", color], env=env,
+                   capture_output=True)
+
+
+def stop_apps():
+    global _wm_proc, _app_procs
+    for p in _app_procs:
+        if p.poll() is None:
+            p.terminate()
+    _app_procs.clear()
+    if _wm_proc and _wm_proc.poll() is None:
+        _wm_proc.terminate()
+    _wm_proc = None
+
+
 # ── public API used by the GUI tab ───────────────────────────────────────────
 
 _vd: VirtualDisplay | None = None
@@ -420,17 +476,22 @@ def start_second_screen(
     if not ok:
         return False, msg
 
+    # Start window manager so apps have a desktop to live in
+    wm_ok, wm_msg = start_window_manager(_vd.display_num)
+    set_background(_vd.display_num)
+
     _stream = MJPEGStream(_vd, port=port, fps=fps)
     ok, url_or_err = _stream.start()
     if not ok:
         _vd.stop()
         return False, url_or_err
 
-    return True, url_or_err   # url_or_err is the phone URL on success
+    return True, url_or_err
 
 
 def stop_second_screen():
     global _vd, _stream
+    stop_apps()
     if _stream:
         _stream.stop()
         _stream = None
@@ -441,6 +502,10 @@ def stop_second_screen():
 
 def is_running() -> bool:
     return _stream is not None and _stream._running
+
+
+def get_display_num() -> int | None:
+    return _vd.display_num if _vd and _vd.active else None
 
 
 def get_displays() -> list[dict]:
