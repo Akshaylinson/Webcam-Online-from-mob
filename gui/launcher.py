@@ -4,21 +4,20 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QListWidget, QListWidgetItem, QTabWidget,
     QLineEdit, QFormLayout, QSpinBox, QCheckBox, QComboBox,
-    QMessageBox, QFileDialog, QTextEdit, QGroupBox, QTableWidget,
-    QTableWidgetItem, QHeaderView
+    QTextEdit, QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
+    QFileDialog
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QColor
 
-# Ensure parent dir is on path when running directly
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gui.discovery import list_devices, connect_wifi, disconnect
-from gui.profiles import get_profile, save_profile, all_profiles
+from gui.profiles import get_profile, save_profile, all_profiles, delete_profile
 from gui import dashboard, recording, webcam, automation
 
 
-# ── Background worker for device discovery ──────────────────────────────────
+# ── Shared device list (refreshed every 3s, broadcast to all tabs) ───────────
 
 class DiscoveryWorker(QThread):
     devices_found = pyqtSignal(list)
@@ -27,9 +26,37 @@ class DiscoveryWorker(QThread):
         self.devices_found.emit(list_devices())
 
 
+class DeviceCombo(QComboBox):
+    """A combo box that always shows live connected devices."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._devices: list[dict] = []
+        self.setMinimumWidth(220)
+        self.setPlaceholderText("No devices found")
+
+    def populate(self, devices: list[dict]):
+        current = self.currentData()
+        self._devices = devices
+        self.clear()
+        for d in devices:
+            label = f"{d['model']}  [{d['serial']}]"
+            self.addItem(label, userData=d["serial"])
+        # restore previous selection if still present
+        for i in range(self.count()):
+            if self.itemData(i) == current:
+                self.setCurrentIndex(i)
+                break
+
+    def selected_serial(self) -> str:
+        return self.currentData() or ""
+
+
 # ── Devices Tab ──────────────────────────────────────────────────────────────
 
 class DevicesTab(QWidget):
+    devices_updated = pyqtSignal(list)   # broadcast to other tabs
+
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
@@ -51,29 +78,38 @@ class DevicesTab(QWidget):
         layout.addWidget(wifi_box)
 
         # Device list
+        layout.addWidget(QLabel("Connected Devices:"))
         self.device_list = QListWidget()
         self.device_list.setMinimumHeight(150)
-        layout.addWidget(QLabel("Connected Devices:"))
         layout.addWidget(self.device_list)
 
         # Action buttons
         btn_row = QHBoxLayout()
-        self.btn_refresh = QPushButton("⟳ Refresh")
-        self.btn_launch = QPushButton("▶ Launch Mirror")
-        self.btn_record = QPushButton("⏺ Record Session")
+        self.btn_refresh    = QPushButton("⟳ Refresh")
+        self.btn_launch     = QPushButton("▶ Launch Mirror")
+        self.btn_stop       = QPushButton("⏹ Stop Mirror")
+        self.btn_record     = QPushButton("⏺ Record Session")
+        self.btn_stop_rec   = QPushButton("⏹ Stop Recording")
         self.btn_disconnect = QPushButton("✕ Disconnect")
+
         self.btn_refresh.clicked.connect(self.refresh)
         self.btn_launch.clicked.connect(self._launch)
+        self.btn_stop.clicked.connect(self._stop_mirror)
         self.btn_record.clicked.connect(self._record)
+        self.btn_stop_rec.clicked.connect(self._stop_recording)
         self.btn_disconnect.clicked.connect(self._disconnect)
-        for b in [self.btn_refresh, self.btn_launch, self.btn_record, self.btn_disconnect]:
+
+        for b in [self.btn_refresh, self.btn_launch, self.btn_stop,
+                  self.btn_record, self.btn_stop_rec, self.btn_disconnect]:
             btn_row.addWidget(b)
         layout.addLayout(btn_row)
 
         self.status_label = QLabel("")
         layout.addWidget(self.status_label)
 
-        # Auto-refresh every 3s
+        # active recording handles: {serial: (Popen, path)}
+        self._recordings: dict[str, tuple] = {}
+
         self._timer = QTimer()
         self._timer.timeout.connect(self.refresh)
         self._timer.start(3000)
@@ -94,6 +130,7 @@ class DevicesTab(QWidget):
                 item.setForeground(QColor("#2ecc71"))
             self.device_list.addItem(item)
         self.status_label.setText(f"{len(devices)} device(s) found")
+        self.devices_updated.emit(devices)
 
     def _selected_serial(self) -> str | None:
         item = self.device_list.currentItem()
@@ -111,22 +148,54 @@ class DevicesTab(QWidget):
     def _launch(self):
         serial = self._selected_serial()
         if not serial:
+            self.status_label.setText("Select a device first")
             return
         dashboard.launch(serial)
-        self.status_label.setText(f"Launched mirror for {serial}")
+        self.status_label.setText(f"Mirror launched for {serial}")
+
+    def _stop_mirror(self):
+        serial = self._selected_serial()
+        if not serial:
+            self.status_label.setText("Select a device first")
+            return
+        dashboard.stop(serial)
+        self.status_label.setText(f"Mirror stopped for {serial}")
 
     def _record(self):
         serial = self._selected_serial()
         if not serial:
+            self.status_label.setText("Select a device first")
             return
+        if serial in self._recordings:
+            proc, _ = self._recordings[serial]
+            if proc.poll() is None:
+                self.status_label.setText(f"Already recording {serial}")
+                return
         proc, path = recording.start_recording(serial)
+        self._recordings[serial] = (proc, path)
         self.status_label.setText(f"Recording → {path}")
+
+    def _stop_recording(self):
+        serial = self._selected_serial()
+        if not serial:
+            self.status_label.setText("Select a device first")
+            return
+        entry = self._recordings.pop(serial, None)
+        if entry:
+            proc, path = entry
+            if proc.poll() is None:
+                proc.terminate()
+            self.status_label.setText(f"Recording saved: {path}")
+        else:
+            self.status_label.setText(f"No active recording for {serial}")
 
     def _disconnect(self):
         serial = self._selected_serial()
         if not serial:
+            self.status_label.setText("Select a device first")
             return
         disconnect(serial)
+        self.status_label.setText(f"Disconnected {serial}")
         self.refresh()
 
 
@@ -136,15 +205,15 @@ class DashboardTab(QWidget):
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Active Sessions"))
+        layout.addWidget(QLabel("Active Mirror Sessions"))
 
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Serial", "Status", "Action"])
+        self.table.setHorizontalHeaderLabels(["Device Serial", "Status", "Action"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table)
 
         btn_row = QHBoxLayout()
-        btn_refresh = QPushButton("⟳ Refresh")
+        btn_refresh  = QPushButton("⟳ Refresh")
         btn_stop_all = QPushButton("⏹ Stop All")
         btn_refresh.clicked.connect(self.refresh)
         btn_stop_all.clicked.connect(self._stop_all)
@@ -162,9 +231,9 @@ class DashboardTab(QWidget):
         self.table.setRowCount(len(sessions))
         for row, (serial, proc) in enumerate(sessions.items()):
             self.table.setItem(row, 0, QTableWidgetItem(serial))
-            status = "running" if proc.poll() is None else "stopped"
+            status = "🟢 running" if proc.poll() is None else "🔴 stopped"
             self.table.setItem(row, 1, QTableWidgetItem(status))
-            btn = QPushButton("Stop")
+            btn = QPushButton("⏹ Stop")
             btn.clicked.connect(lambda _, s=serial: self._stop(s))
             self.table.setCellWidget(row, 2, btn)
 
@@ -184,13 +253,13 @@ class ProfilesTab(QWidget):
         super().__init__()
         layout = QHBoxLayout(self)
 
-        # Left: profile list
+        # Left: saved profiles list
         left = QVBoxLayout()
+        left.addWidget(QLabel("Saved Profiles"))
         self.profile_list = QListWidget()
         self.profile_list.currentTextChanged.connect(self._load_profile)
-        left.addWidget(QLabel("Saved Profiles"))
         left.addWidget(self.profile_list)
-        btn_del = QPushButton("Delete")
+        btn_del = QPushButton("🗑 Delete Profile")
         btn_del.clicked.connect(self._delete)
         left.addWidget(btn_del)
         layout.addLayout(left)
@@ -198,8 +267,8 @@ class ProfilesTab(QWidget):
         # Right: settings form
         right = QVBoxLayout()
         form = QFormLayout()
-        self.serial_input = QLineEdit()
-        self.serial_input.setPlaceholderText("device serial or IP:port")
+
+        self.device_combo = DeviceCombo()
         self.fps_spin = QSpinBox()
         self.fps_spin.setRange(1, 120)
         self.fps_spin.setValue(60)
@@ -209,18 +278,23 @@ class ProfilesTab(QWidget):
         self.size_spin.setSpecialValueText("No limit")
         self.bitrate_input = QLineEdit("8M")
         self.stay_awake = QCheckBox()
-        form.addRow("Serial / IP:", self.serial_input)
+
+        form.addRow("Device:", self.device_combo)
         form.addRow("Max FPS:", self.fps_spin)
         form.addRow("Max Size (px):", self.size_spin)
         form.addRow("Bitrate:", self.bitrate_input)
         form.addRow("Stay Awake:", self.stay_awake)
         right.addLayout(form)
-        btn_save = QPushButton("Save Profile")
+
+        btn_save = QPushButton("💾 Save Profile")
         btn_save.clicked.connect(self._save)
         right.addWidget(btn_save)
         layout.addLayout(right)
 
         self._refresh_list()
+
+    def on_devices_updated(self, devices: list):
+        self.device_combo.populate(devices)
 
     def _refresh_list(self):
         self.profile_list.clear()
@@ -231,14 +305,18 @@ class ProfilesTab(QWidget):
         if not serial:
             return
         p = get_profile(serial)
-        self.serial_input.setText(serial)
+        # select matching device in combo if present
+        for i in range(self.device_combo.count()):
+            if self.device_combo.itemData(i) == serial:
+                self.device_combo.setCurrentIndex(i)
+                break
         self.fps_spin.setValue(p.get("max_fps", 60))
-        self.size_spin.setValue(p.get("max_size", 0))
+        self.size_spin.setValue(p.get("max_size") or 0)
         self.bitrate_input.setText(p.get("bitrate", "8M"))
         self.stay_awake.setChecked(p.get("stay_awake", False))
 
     def _save(self):
-        serial = self.serial_input.text().strip()
+        serial = self.device_combo.selected_serial()
         if not serial:
             return
         save_profile(serial, {
@@ -250,7 +328,6 @@ class ProfilesTab(QWidget):
         self._refresh_list()
 
     def _delete(self):
-        from gui.profiles import delete_profile
         item = self.profile_list.currentItem()
         if item:
             delete_profile(item.text())
@@ -265,21 +342,20 @@ class WebcamTab(QWidget):
         layout = QVBoxLayout(self)
 
         form = QFormLayout()
-        self.serial_input = QLineEdit()
-        self.serial_input.setPlaceholderText("device serial")
+        self.device_combo = DeviceCombo()
         self.v4l2_combo = QComboBox()
         self.v4l2_combo.addItems(webcam.list_v4l2_devices() or ["/dev/video0"])
         self.camera_combo = QComboBox()
         self.camera_combo.addItems(["back", "front"])
-        form.addRow("Device Serial:", self.serial_input)
+        form.addRow("Device:", self.device_combo)
         form.addRow("v4l2 Sink:", self.v4l2_combo)
         form.addRow("Camera:", self.camera_combo)
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
-        btn_load = QPushButton("Load v4l2loopback")
+        btn_load  = QPushButton("⚙ Load v4l2loopback")
         btn_start = QPushButton("▶ Start Webcam")
-        btn_stop = QPushButton("⏹ Stop Webcam")
+        btn_stop  = QPushButton("⏹ Stop Webcam")
         btn_load.clicked.connect(self._load_module)
         btn_start.clicked.connect(self._start)
         btn_stop.clicked.connect(self._stop)
@@ -292,6 +368,9 @@ class WebcamTab(QWidget):
         layout.addWidget(self.status)
         self._proc = None
 
+    def on_devices_updated(self, devices: list):
+        self.device_combo.populate(devices)
+
     def _load_module(self):
         ok, msg = webcam.ensure_v4l2loopback()
         self.status.setText(msg)
@@ -299,21 +378,23 @@ class WebcamTab(QWidget):
         self.v4l2_combo.addItems(webcam.list_v4l2_devices() or ["/dev/video0"])
 
     def _start(self):
-        serial = self.serial_input.text().strip()
+        serial = self.device_combo.selected_serial()
         if not serial:
-            self.status.setText("Enter a device serial first")
+            self.status.setText("Select a device first")
             return
         self._proc = webcam.start_webcam(
             serial,
             v4l2_sink=self.v4l2_combo.currentText(),
             camera=self.camera_combo.currentText(),
         )
-        self.status.setText(f"Streaming to {self.v4l2_combo.currentText()}")
+        self.status.setText(f"Streaming {self.camera_combo.currentText()} camera → {self.v4l2_combo.currentText()}")
 
     def _stop(self):
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
             self.status.setText("Webcam stopped")
+        else:
+            self.status.setText("No active webcam stream")
 
 
 # ── Recordings Tab ───────────────────────────────────────────────────────────
@@ -323,14 +404,26 @@ class RecordingsTab(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
 
+        layout.addWidget(QLabel(f"Saved recordings in: {recording.RECORDINGS_DIR}"))
+
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["File", "Size (MB)", "Created"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table)
 
+        btn_row = QHBoxLayout()
         btn_refresh = QPushButton("⟳ Refresh")
+        btn_open    = QPushButton("📂 Open Folder")
         btn_refresh.clicked.connect(self.refresh)
-        layout.addWidget(btn_refresh)
+        btn_open.clicked.connect(self._open_folder)
+        btn_row.addWidget(btn_refresh)
+        btn_row.addWidget(btn_open)
+        layout.addLayout(btn_row)
+
+        # Auto-refresh every 5s so new recordings appear
+        self._timer = QTimer()
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(5000)
         self.refresh()
 
     def refresh(self):
@@ -341,36 +434,93 @@ class RecordingsTab(QWidget):
             self.table.setItem(row, 1, QTableWidgetItem(str(r["size_mb"])))
             self.table.setItem(row, 2, QTableWidgetItem(r["created"]))
 
+    def _open_folder(self):
+        import subprocess as sp
+        sp.Popen(["xdg-open", str(recording.RECORDINGS_DIR)])
+
 
 # ── Automation Tab ───────────────────────────────────────────────────────────
+
+PRESET_COMMANDS = [
+    ("-- select a preset --", ""),
+    ("Battery status",           "dumpsys battery"),
+    ("Device info",              "getprop ro.product.model"),
+    ("Android version",          "getprop ro.build.version.release"),
+    ("Screen resolution",        "wm size"),
+    ("Screen density",           "wm density"),
+    ("List running apps",        "dumpsys activity activities | grep mResumedActivity"),
+    ("Available storage",        "df /sdcard"),
+    ("Network interfaces",       "ip addr show"),
+    ("WiFi info",                "dumpsys wifi | grep mWifiInfo"),
+    ("Clear app cache (enter pkg)", "pm clear <package>"),
+    ("Force stop app (enter pkg)",  "am force-stop <package>"),
+    ("Enable airplane mode",     "settings put global airplane_mode_on 1"),
+    ("Disable airplane mode",    "settings put global airplane_mode_on 0"),
+    ("Reboot device",            "reboot"),
+]
+
 
 class AutomationTab(QWidget):
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
 
+        # ── What is this tab? ────────────────────────────────────────────────
+        info = QGroupBox("ℹ What is the Automation tab?")
+        info_layout = QVBoxLayout(info)
+        info_text = QLabel(
+            "The Automation tab lets you control your Android device directly from your desktop "
+            "without touching the phone:\n\n"
+            "• 📷 Screenshot — capture the phone screen and save it to ~/scrcpy-screenshots/\n"
+            "• ▶ Run Shell — run any ADB shell command (use presets or type your own)\n"
+            "• 📦 Install APK — sideload any .apk file directly onto the device\n"
+            "• 📋 List Packages — see every installed app's package name\n\n"
+            "APK install lets you push apps that aren't on the Play Store — useful for testing "
+            "your own builds, installing modded apps, or deploying enterprise apps."
+        )
+        info_text.setWordWrap(True)
+        info_layout.addWidget(info_text)
+        layout.addWidget(info)
+
+        # ── Device + controls ────────────────────────────────────────────────
         form = QFormLayout()
-        self.serial_input = QLineEdit()
-        self.serial_input.setPlaceholderText("device serial")
+        self.device_combo = DeviceCombo()
+
+        # Preset shell commands dropdown
+        self.preset_combo = QComboBox()
+        for label, _ in PRESET_COMMANDS:
+            self.preset_combo.addItem(label)
+        self.preset_combo.currentIndexChanged.connect(self._apply_preset)
+
         self.shell_input = QLineEdit()
-        self.shell_input.setPlaceholderText("adb shell command")
+        self.shell_input.setPlaceholderText("or type any adb shell command")
+
         self.apk_input = QLineEdit()
         self.apk_input.setPlaceholderText("/path/to/app.apk")
-        form.addRow("Device Serial:", self.serial_input)
+        btn_browse = QPushButton("Browse…")
+        btn_browse.clicked.connect(self._browse_apk)
+        apk_row = QHBoxLayout()
+        apk_row.addWidget(self.apk_input)
+        apk_row.addWidget(btn_browse)
+
+        form.addRow("Device:", self.device_combo)
+        form.addRow("Preset Command:", self.preset_combo)
         form.addRow("Shell Command:", self.shell_input)
-        form.addRow("APK Path:", self.apk_input)
+        form.addRow("APK Path:", apk_row)
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
         btn_screenshot = QPushButton("📷 Screenshot")
-        btn_shell = QPushButton("▶ Run Shell")
-        btn_install = QPushButton("📦 Install APK")
-        btn_packages = QPushButton("📋 List Packages")
+        btn_shell      = QPushButton("▶ Run Shell")
+        btn_install    = QPushButton("📦 Install APK")
+        btn_packages   = QPushButton("📋 List Packages")
+        btn_clear      = QPushButton("🗑 Clear Output")
         btn_screenshot.clicked.connect(self._screenshot)
         btn_shell.clicked.connect(self._shell)
         btn_install.clicked.connect(self._install)
         btn_packages.clicked.connect(self._packages)
-        for b in [btn_screenshot, btn_shell, btn_install, btn_packages]:
+        btn_clear.clicked.connect(lambda: self.output.clear())
+        for b in [btn_screenshot, btn_shell, btn_install, btn_packages, btn_clear]:
             btn_row.addWidget(b)
         layout.addLayout(btn_row)
 
@@ -379,23 +529,42 @@ class AutomationTab(QWidget):
         self.output.setFont(QFont("Monospace", 9))
         layout.addWidget(self.output)
 
+    def on_devices_updated(self, devices: list):
+        self.device_combo.populate(devices)
+
+    def _apply_preset(self, index: int):
+        _, cmd = PRESET_COMMANDS[index]
+        if cmd:
+            self.shell_input.setText(cmd)
+
+    def _browse_apk(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select APK", "", "APK Files (*.apk)")
+        if path:
+            self.apk_input.setText(path)
+
     def _serial(self) -> str:
-        return self.serial_input.text().strip()
+        return self.device_combo.selected_serial()
 
     def _log(self, text: str):
-        self.output.append(text)
+        self.output.append(text + "\n")
 
     def _screenshot(self):
         s = self._serial()
         if not s:
+            self._log("⚠ Select a device first")
             return
+        self._log(f"Taking screenshot on {s}…")
         path = automation.screenshot(s)
-        self._log(f"Screenshot saved: {path}")
+        self._log(f"✅ Screenshot saved: {path}")
 
     def _shell(self):
         s = self._serial()
         cmd = self.shell_input.text().strip()
-        if not s or not cmd:
+        if not s:
+            self._log("⚠ Select a device first")
+            return
+        if not cmd:
+            self._log("⚠ Enter a shell command")
             return
         code, out = automation.shell(s, cmd)
         self._log(f"$ {cmd}\n{out}\n[exit {code}]")
@@ -403,17 +572,24 @@ class AutomationTab(QWidget):
     def _install(self):
         s = self._serial()
         apk = self.apk_input.text().strip()
-        if not s or not apk:
+        if not s:
+            self._log("⚠ Select a device first")
             return
+        if not apk:
+            self._log("⚠ Enter or browse to an APK path")
+            return
+        self._log(f"Installing {apk} on {s}…")
         code, out = automation.install_apk(s, apk)
-        self._log(f"Install: {out} [exit {code}]")
+        self._log(f"{'✅' if code == 0 else '❌'} {out} [exit {code}]")
 
     def _packages(self):
         s = self._serial()
         if not s:
+            self._log("⚠ Select a device first")
             return
+        self._log(f"Fetching packages on {s}…")
         pkgs = automation.list_packages(s)
-        self._log("\n".join(pkgs) if pkgs else "No packages found")
+        self._log(f"Found {len(pkgs)} packages:\n" + "\n".join(pkgs))
 
 
 # ── Main Window ──────────────────────────────────────────────────────────────
@@ -422,15 +598,27 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("scrcpy Product Layer")
-        self.setMinimumSize(800, 560)
+        self.setMinimumSize(860, 600)
+
+        self.devices_tab   = DevicesTab()
+        self.dashboard_tab = DashboardTab()
+        self.profiles_tab  = ProfilesTab()
+        self.webcam_tab    = WebcamTab()
+        self.recordings_tab = RecordingsTab()
+        self.automation_tab = AutomationTab()
+
+        # Wire device discovery to all tabs that need a device dropdown
+        self.devices_tab.devices_updated.connect(self.profiles_tab.on_devices_updated)
+        self.devices_tab.devices_updated.connect(self.webcam_tab.on_devices_updated)
+        self.devices_tab.devices_updated.connect(self.automation_tab.on_devices_updated)
 
         tabs = QTabWidget()
-        tabs.addTab(DevicesTab(), "📱 Devices")
-        tabs.addTab(DashboardTab(), "🖥 Dashboard")
-        tabs.addTab(ProfilesTab(), "⚙ Profiles")
-        tabs.addTab(WebcamTab(), "📷 Webcam")
-        tabs.addTab(RecordingsTab(), "⏺ Recordings")
-        tabs.addTab(AutomationTab(), "🤖 Automation")
+        tabs.addTab(self.devices_tab,    "📱 Devices")
+        tabs.addTab(self.dashboard_tab,  "🖥 Dashboard")
+        tabs.addTab(self.profiles_tab,   "⚙ Profiles")
+        tabs.addTab(self.webcam_tab,     "📷 Webcam")
+        tabs.addTab(self.recordings_tab, "⏺ Recordings")
+        tabs.addTab(self.automation_tab, "🤖 Automation")
         self.setCentralWidget(tabs)
 
 
