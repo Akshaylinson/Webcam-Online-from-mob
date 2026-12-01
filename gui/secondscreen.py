@@ -304,6 +304,9 @@ class MJPEGStream:
         # Start HTTP server
         stream = self
 
+        class ReuseHTTPServer(HTTPServer):
+            allow_reuse_address = True
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a): pass  # silence access logs
 
@@ -360,7 +363,7 @@ class MJPEGStream:
                     self.wfile.write(html.encode())
 
         try:
-            self._server = HTTPServer(("0.0.0.0", self.port), Handler)
+            self._server = ReuseHTTPServer(("0.0.0.0", self.port), Handler)
             self._server_thread = threading.Thread(
                 target=self._server.serve_forever, daemon=True
             )
@@ -394,8 +397,11 @@ class MJPEGStream:
         self._running = False
         if self._ffmpeg_proc and self._ffmpeg_proc.poll() is None:
             self._ffmpeg_proc.terminate()
+            self._ffmpeg_proc = None
         if self._server:
             self._server.shutdown()
+            self._server.server_close()
+            self._server = None
 
 
 # ── window manager + app launcher ────────────────────────────────────────────
@@ -495,6 +501,7 @@ def stop_second_screen():
     if _stream:
         _stream.stop()
         _stream = None
+        time.sleep(0.5)  # allow OS to release the port
     if _vd:
         _vd.stop()
         _vd = None
