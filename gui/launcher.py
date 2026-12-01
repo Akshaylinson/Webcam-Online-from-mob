@@ -70,11 +70,14 @@ class DevicesTab(QWidget):
         self.port_input.setFixedWidth(60)
         btn_wifi = QPushButton("Connect")
         btn_wifi.clicked.connect(self._connect_wifi)
+        btn_scan = QPushButton("🔍 Scan Network")
+        btn_scan.clicked.connect(self._scan_wifi)
         wifi_layout.addWidget(QLabel("IP:"))
         wifi_layout.addWidget(self.ip_input)
         wifi_layout.addWidget(QLabel("Port:"))
         wifi_layout.addWidget(self.port_input)
         wifi_layout.addWidget(btn_wifi)
+        wifi_layout.addWidget(btn_scan)
         layout.addWidget(wifi_box)
 
         # Device list
@@ -86,21 +89,16 @@ class DevicesTab(QWidget):
         # Action buttons
         btn_row = QHBoxLayout()
         self.btn_refresh    = QPushButton("⟳ Refresh")
-        self.btn_launch     = QPushButton("▶ Launch Mirror")
-        self.btn_stop       = QPushButton("⏹ Stop Mirror")
+        self.btn_mirror     = QPushButton("▶ Launch Mirror")
         self.btn_record     = QPushButton("⏺ Record Session")
-        self.btn_stop_rec   = QPushButton("⏹ Stop Recording")
         self.btn_disconnect = QPushButton("✕ Disconnect")
 
         self.btn_refresh.clicked.connect(self.refresh)
-        self.btn_launch.clicked.connect(self._launch)
-        self.btn_stop.clicked.connect(self._stop_mirror)
-        self.btn_record.clicked.connect(self._record)
-        self.btn_stop_rec.clicked.connect(self._stop_recording)
+        self.btn_mirror.clicked.connect(self._toggle_mirror)
+        self.btn_record.clicked.connect(self._toggle_record)
         self.btn_disconnect.clicked.connect(self._disconnect)
 
-        for b in [self.btn_refresh, self.btn_launch, self.btn_stop,
-                  self.btn_record, self.btn_stop_rec, self.btn_disconnect]:
+        for b in [self.btn_refresh, self.btn_mirror, self.btn_record, self.btn_disconnect]:
             btn_row.addWidget(b)
         layout.addLayout(btn_row)
 
@@ -109,6 +107,7 @@ class DevicesTab(QWidget):
 
         # active recording handles: {serial: (Popen, path)}
         self._recordings: dict[str, tuple] = {}
+        self._mirroring: set[str] = set()
 
         self._timer = QTimer()
         self._timer.timeout.connect(self.refresh)
@@ -145,49 +144,53 @@ class DevicesTab(QWidget):
         self.status_label.setText(msg)
         self.refresh()
 
-    def _launch(self):
+    def _scan_wifi(self):
+        ip = self.ip_input.text().strip()
+        if not ip:
+            self.status_label.setText("Enter a base IP to scan (e.g. 192.168.1.1)")
+            return
+        self.status_label.setText("Scanning network… (this may take a few seconds)")
+        from gui.discovery import scan_wifi_range
+        port = int(self.port_input.text().strip() or "5555")
+        found = scan_wifi_range(ip, port)
+        if found:
+            self.status_label.setText(f"Found: {', '.join(found)}")
+        else:
+            self.status_label.setText("No ADB devices found on subnet")
+        self.refresh()
+
+    def _toggle_mirror(self):
         serial = self._selected_serial()
         if not serial:
             self.status_label.setText("Select a device first")
             return
-        dashboard.launch(serial)
-        self.status_label.setText(f"Mirror launched for {serial}")
+        if serial in self._mirroring:
+            dashboard.stop(serial)
+            self._mirroring.discard(serial)
+            self.btn_mirror.setText("▶ Launch Mirror")
+            self.status_label.setText(f"Mirror stopped for {serial}")
+        else:
+            dashboard.launch(serial)
+            self._mirroring.add(serial)
+            self.btn_mirror.setText("⏹ Stop Mirror")
+            self.status_label.setText(f"Mirror launched for {serial}")
 
-    def _stop_mirror(self):
-        serial = self._selected_serial()
-        if not serial:
-            self.status_label.setText("Select a device first")
-            return
-        dashboard.stop(serial)
-        self.status_label.setText(f"Mirror stopped for {serial}")
-
-    def _record(self):
+    def _toggle_record(self):
         serial = self._selected_serial()
         if not serial:
             self.status_label.setText("Select a device first")
             return
         if serial in self._recordings:
-            proc, _ = self._recordings[serial]
-            if proc.poll() is None:
-                self.status_label.setText(f"Already recording {serial}")
-                return
-        proc, path = recording.start_recording(serial)
-        self._recordings[serial] = (proc, path)
-        self.status_label.setText(f"Recording → {path}")
-
-    def _stop_recording(self):
-        serial = self._selected_serial()
-        if not serial:
-            self.status_label.setText("Select a device first")
-            return
-        entry = self._recordings.pop(serial, None)
-        if entry:
-            proc, path = entry
+            proc, path = self._recordings.pop(serial)
             if proc.poll() is None:
                 proc.terminate()
+            self.btn_record.setText("⏺ Record Session")
             self.status_label.setText(f"Recording saved: {path}")
         else:
-            self.status_label.setText(f"No active recording for {serial}")
+            proc, path = recording.start_recording(serial)
+            self._recordings[serial] = (proc, path)
+            self.btn_record.setText("⏹ Stop Recording")
+            self.status_label.setText(f"Recording → {path}")
 
     def _disconnect(self):
         serial = self._selected_serial()
@@ -345,7 +348,11 @@ class WebcamTab(QWidget):
         self.device_combo = DeviceCombo()
 
         self.v4l2_combo = QComboBox()
-        self.v4l2_combo.addItems(webcam.list_v4l2_devices() or ["/dev/video0"])
+        v4l2_devices = webcam.list_v4l2_devices() or ["/dev/video10"]
+        self.v4l2_combo.addItems(v4l2_devices)
+        # default to the loopback device (video10) if present
+        loopback_idx = next((i for i, d in enumerate(v4l2_devices) if "10" in d), 0)
+        self.v4l2_combo.setCurrentIndex(loopback_idx)
 
         self.camera_combo = QComboBox()
         self.camera_combo.addItems(["back", "front"])
@@ -365,6 +372,9 @@ class WebcamTab(QWidget):
         self.bitrate_combo.addItems(["2M", "4M", "8M", "1M"])
         self.bitrate_combo.setEditable(True)
 
+        self.preview_combo = QComboBox()
+        self.preview_combo.addItems(["No Preview (default)", "Show Preview Window"])
+
         form.addRow("Device:", self.device_combo)
         form.addRow("v4l2 Sink:", self.v4l2_combo)
         form.addRow("Camera Facing:", self.camera_combo)
@@ -372,18 +382,19 @@ class WebcamTab(QWidget):
         form.addRow("Video Codec:", self.codec_combo)
         form.addRow("Max Size (px):", self.size_combo)
         form.addRow("Bitrate:", self.bitrate_combo)
+        form.addRow("Webcam Preview:", self.preview_combo)
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
         btn_load      = QPushButton("⚙ Load v4l2loopback")
+        btn_reload    = QPushButton("↺ Reload Module")
         btn_list_cams = QPushButton("🔍 List Cameras")
-        btn_start     = QPushButton("▶ Start Webcam")
-        btn_stop      = QPushButton("⏹ Stop Webcam")
+        self.btn_webcam = QPushButton("▶ Start Webcam")
         btn_load.clicked.connect(self._load_module)
+        btn_reload.clicked.connect(self._reload_module)
         btn_list_cams.clicked.connect(self._list_cameras)
-        btn_start.clicked.connect(self._start)
-        btn_stop.clicked.connect(self._stop)
-        for b in [btn_load, btn_list_cams, btn_start, btn_stop]:
+        self.btn_webcam.clicked.connect(self._toggle_webcam)
+        for b in [btn_load, btn_reload, btn_list_cams, self.btn_webcam]:
             btn_row.addWidget(b)
         layout.addLayout(btn_row)
 
@@ -402,10 +413,21 @@ class WebcamTab(QWidget):
         self.device_combo.populate(devices)
 
     def _load_module(self):
-        ok, msg = webcam.ensure_v4l2loopback()
+        ok, msg = webcam.ensure_v4l2loopback(reload=False)
         self.status.setText(msg)
+        self._refresh_v4l2_devices()
+
+    def _reload_module(self):
+        ok, msg = webcam.ensure_v4l2loopback(reload=True)
+        self.status.setText(msg)
+        self._refresh_v4l2_devices()
+
+    def _refresh_v4l2_devices(self):
+        devices = webcam.list_v4l2_devices() or ["/dev/video10"]
         self.v4l2_combo.clear()
-        self.v4l2_combo.addItems(webcam.list_v4l2_devices() or ["/dev/video0"])
+        self.v4l2_combo.addItems(devices)
+        loopback_idx = next((i for i, d in enumerate(devices) if "10" in d), 0)
+        self.v4l2_combo.setCurrentIndex(loopback_idx)
 
     def _list_cameras(self):
         serial = self.device_combo.selected_serial()
@@ -417,11 +439,23 @@ class WebcamTab(QWidget):
         self.log.setPlainText(out)
         self.status.setText("Done — see camera IDs below, enter one in Camera ID field")
 
+    def _toggle_webcam(self):
+        if self._proc and self._proc.poll() is None:
+            self._proc.terminate()
+            self._proc = None
+            self.btn_webcam.setText("▶ Start Webcam")
+            self.status.setText("Webcam stopped")
+        else:
+            self._start()
+            if self._proc:
+                self.btn_webcam.setText("⏹ Stop Webcam")
+
     def _start(self):
         serial = self.device_combo.selected_serial()
         if not serial:
             self.status.setText("Select a device first")
             return
+        preview = self.preview_combo.currentIndex() == 1
         self._proc = webcam.start_webcam(
             serial,
             v4l2_sink=self.v4l2_combo.currentText(),
@@ -430,6 +464,7 @@ class WebcamTab(QWidget):
             codec=self.codec_combo.currentText(),
             max_size=self.size_combo.currentText(),
             bitrate=self.bitrate_combo.currentText(),
+            preview=preview,
         )
         self.status.setText(
             f"Streaming → {self.v4l2_combo.currentText()}  "

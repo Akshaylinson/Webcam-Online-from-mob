@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=scrcpy GUI
+Comment=Android mirroring, webcam, and device management
+Exec=/usr/bin/python3 /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/main.py
+Icon=/home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/scrcpy.png
+Terminal=false
+Categories=Utility;
+StartupNotify=true
