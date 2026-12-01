@@ -1,5 +1,6 @@
 import sys
 import os
+import threading
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QListWidget, QListWidgetItem, QTabWidget,
@@ -14,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gui.discovery import list_devices, connect_wifi, disconnect
 from gui.profiles import get_profile, save_profile, all_profiles, delete_profile
-from gui import dashboard, recording, webcam, automation
+from gui import dashboard, recording, webcam, automation, secondscreen
 
 
 # ── Shared device list (refreshed every 3s, broadcast to all tabs) ───────────
@@ -676,6 +677,230 @@ class AutomationTab(QWidget):
         self._log(f"Found {len(pkgs)} packages:\n" + "\n".join(pkgs))
 
 
+# ── Second Screen Tab ───────────────────────────────────────────────────────
+
+class SecondScreenTab(QWidget):
+    """
+    Turns your Android phone into a second/third/fourth monitor.
+
+    X11  : creates a real virtual monitor via xrandr — mouse crosses over,
+           drag windows into it, click buttons with your mouse.
+    Wayland: streams a virtual framebuffer (Xvfb) to the phone browser —
+             no native mouse crossover; guides user to install Orbiscreen
+             for the full experience.
+    """
+
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+
+        # ── Session info banner ──────────────────────────────────────────────
+        session = secondscreen.get_session_type()
+        deps    = secondscreen.check_dependencies()
+
+        if session == "x11":
+            banner_text = (
+                "✅  X11 session detected — full second screen mode available.\n"
+                "Your mouse will cross over into the phone screen naturally. "
+                "Drag any window onto it just like an HDMI monitor."
+            )
+            banner_color = "#1a3a1a"
+        else:
+            banner_text = (
+                f"⚠️  Wayland session detected ({os.environ.get('XDG_CURRENT_DESKTOP','')}).\n"
+                "On Wayland, the phone screen works as a stream viewer — "
+                "you can see your desktop on the phone, but the mouse will NOT "
+                "cross over automatically.\n\n"
+                "👉  For full second-monitor experience on Wayland (mouse crossover, "
+                "drag windows, stylus), install Orbiscreen:\n"
+                "    sudo add-apt-repository ppa:shadow-x78/ppa -y\n"
+                "    sudo apt update && sudo apt install orbiscreen -y\n"
+                "Then install the Orbiscreen app on your phone from the same GitHub releases."
+            )
+            banner_color = "#3a2a00"
+
+        banner = QLabel(banner_text)
+        banner.setWordWrap(True)
+        banner.setStyleSheet(
+            f"background:{banner_color}; padding:10px; border-radius:6px;"
+        )
+        layout.addWidget(banner)
+
+        # ── Dependency check ─────────────────────────────────────────────────
+        missing = [k for k, v in deps.items() if not v]
+        if missing:
+            dep_label = QLabel(
+                f"⚠️  Missing tools: {', '.join(missing)}\n"
+                f"Install with: sudo apt install {' '.join(missing).replace('Xvfb','xvfb')}"
+            )
+            dep_label.setWordWrap(True)
+            dep_label.setStyleSheet(
+                "background:#3a1a1a; padding:8px; border-radius:4px;"
+            )
+            layout.addWidget(dep_label)
+
+        # ── Connected displays info ──────────────────────────────────────────
+        displays = secondscreen.get_displays()
+        disp_text = "  ".join(
+            f"{d['name']} {d['w']}×{d['h']} @({d['x']},{d['y']})"
+            for d in displays
+        ) or "No displays detected"
+        self.disp_label = QLabel(f"Current displays: {disp_text}")
+        self.disp_label.setStyleSheet("color:#aaa; font-size:11px;")
+        layout.addWidget(self.disp_label)
+
+        # ── Device selector (same pattern as other tabs) ─────────────────────
+        form = QFormLayout()
+        self.device_combo = DeviceCombo()
+        self.device_combo.setToolTip(
+            "Select the phone that will act as the second screen"
+        )
+
+        # Resolution presets
+        self.res_combo = QComboBox()
+        self.res_combo.addItems([
+            "1080×1920  (portrait phone)",
+            "1920×1080  (landscape phone/tablet)",
+            "1200×2000  (large tablet portrait)",
+            "2560×1600  (large tablet landscape)",
+            "720×1280   (small phone)",
+        ])
+        self._resolutions = [
+            (1080, 1920), (1920, 1080), (1200, 2000), (2560, 1600), (720, 1280)
+        ]
+
+        # Position relative to existing monitors
+        self.pos_combo = QComboBox()
+        self.pos_combo.addItems(["Right of all screens", "Left of all screens",
+                                  "Above all screens",   "Below all screens"])
+        self._positions = ["right", "left", "above", "below"]
+
+        # Stream settings
+        self.fps_combo = QComboBox()
+        self.fps_combo.addItems(["30", "24", "15", "60"])
+
+        self.port_input = QLineEdit("8080")
+        self.port_input.setFixedWidth(80)
+
+        form.addRow("Phone Device:",   self.device_combo)
+        form.addRow("Resolution:",     self.res_combo)
+        form.addRow("Position:",       self.pos_combo)
+        form.addRow("Stream FPS:",     self.fps_combo)
+        form.addRow("HTTP Port:",      self.port_input)
+        layout.addLayout(form)
+
+        # ── Buttons ──────────────────────────────────────────────────────────
+        btn_row = QHBoxLayout()
+        self.btn_start   = QPushButton("🖥 Start Second Screen")
+        self.btn_stop    = QPushButton("⏹ Stop")
+        btn_refresh_disp = QPushButton("⟳ Refresh Displays")
+        self.btn_start.clicked.connect(self._start)
+        self.btn_stop.clicked.connect(self._stop)
+        self.btn_stop.setEnabled(False)
+        btn_refresh_disp.clicked.connect(self._refresh_displays)
+        btn_row.addWidget(self.btn_start)
+        btn_row.addWidget(self.btn_stop)
+        btn_row.addWidget(btn_refresh_disp)
+        layout.addLayout(btn_row)
+
+        # ── Status + URL ─────────────────────────────────────────────────────
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.url_box = QGroupBox("📱 Open this URL on your phone")
+        url_layout = QHBoxLayout(self.url_box)
+        self.url_label = QLabel("—")
+        self.url_label.setFont(QFont("Monospace", 12))
+        self.url_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        btn_copy = QPushButton("Copy")
+        btn_copy.clicked.connect(self._copy_url)
+        url_layout.addWidget(self.url_label)
+        url_layout.addWidget(btn_copy)
+        self.url_box.setVisible(False)
+        layout.addWidget(self.url_box)
+
+        # ── How to use instructions ──────────────────────────────────────────
+        how_to = QGroupBox("How to use")
+        how_layout = QVBoxLayout(how_to)
+        how_text = QLabel(
+            "1. Connect your phone via USB cable (or WiFi — it must appear in Devices tab)\n"
+            "2. Choose resolution matching your phone's screen orientation\n"
+            "3. Choose position (Right = phone is to the right of your laptop/monitor)\n"
+            "4. Click \"Start Second Screen\"\n"
+            "5. Open the URL shown above in Chrome on your phone → tap to go full screen\n"
+            "6. On X11: move your mouse past the right edge of your screen — "
+            "it will appear on the phone\n"
+            "7. Drag any window to the right edge — it will move onto the phone screen\n\n"
+            "Works alongside your HDMI monitor — laptop + HDMI monitor + phone = 3 screens."
+        )
+        how_text.setWordWrap(True)
+        how_layout.addWidget(how_text)
+        layout.addWidget(how_to)
+
+        layout.addStretch()
+        self._current_url = ""
+
+    def on_devices_updated(self, devices: list):
+        self.device_combo.populate(devices)
+
+    def _refresh_displays(self):
+        displays = secondscreen.get_displays()
+        disp_text = "  ".join(
+            f"{d['name']} {d['w']}×{d['h']} @({d['x']},{d['y']})"
+            for d in displays
+        ) or "No displays detected"
+        self.disp_label.setText(f"Current displays: {disp_text}")
+
+    def _start(self):
+        w, h = self._resolutions[self.res_combo.currentIndex()]
+        pos   = self._positions[self.pos_combo.currentIndex()]
+        fps   = int(self.fps_combo.currentText())
+        try:
+            port = int(self.port_input.text().strip())
+        except ValueError:
+            port = 8080
+
+        self.status_label.setText("Starting virtual display and stream…")
+        self.btn_start.setEnabled(False)
+
+        # Run in thread so UI doesn't freeze
+        def _run():
+            ok, result = secondscreen.start_second_screen(
+                width=w, height=h, position=pos, port=port, fps=fps
+            )
+            # Update UI from main thread
+            from PyQt6.QtCore import QMetaObject, Q_ARG
+            if ok:
+                self._current_url = result
+                self.url_label.setText(result)
+                self.url_box.setVisible(True)
+                self.status_label.setText(
+                    f"✅ Second screen running — {w}×{h} {pos}  |  "
+                    f"Open the URL on your phone in Chrome"
+                )
+                self.btn_stop.setEnabled(True)
+            else:
+                self.status_label.setText(f"❌ {result}")
+                self.btn_start.setEnabled(True)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _stop(self):
+        secondscreen.stop_second_screen()
+        self.status_label.setText("Second screen stopped")
+        self.url_box.setVisible(False)
+        self.btn_start.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self._refresh_displays()
+
+    def _copy_url(self):
+        QApplication.clipboard().setText(self._current_url)
+        self.status_label.setText(f"Copied: {self._current_url}")
+
+
 # ── Main Window ──────────────────────────────────────────────────────────────
 
 class MainWindow(QMainWindow):
@@ -695,19 +920,22 @@ class MainWindow(QMainWindow):
         self.webcam_tab    = WebcamTab()
         self.recordings_tab = RecordingsTab()
         self.automation_tab = AutomationTab()
+        self.secondscreen_tab = SecondScreenTab()
 
         # Wire device discovery to all tabs that need a device dropdown
         self.devices_tab.devices_updated.connect(self.profiles_tab.on_devices_updated)
         self.devices_tab.devices_updated.connect(self.webcam_tab.on_devices_updated)
         self.devices_tab.devices_updated.connect(self.automation_tab.on_devices_updated)
+        self.devices_tab.devices_updated.connect(self.secondscreen_tab.on_devices_updated)
 
         tabs = QTabWidget()
-        tabs.addTab(self.devices_tab,    "📱 Devices")
-        tabs.addTab(self.dashboard_tab,  "🖥 Dashboard")
-        tabs.addTab(self.profiles_tab,   "⚙ Profiles")
-        tabs.addTab(self.webcam_tab,     "📷 Webcam")
-        tabs.addTab(self.recordings_tab, "⏺ Recordings")
-        tabs.addTab(self.automation_tab, "🤖 Automation")
+        tabs.addTab(self.devices_tab,      "📱 Devices")
+        tabs.addTab(self.dashboard_tab,    "🖥 Dashboard")
+        tabs.addTab(self.profiles_tab,     "⚙ Profiles")
+        tabs.addTab(self.webcam_tab,       "📷 Webcam")
+        tabs.addTab(self.recordings_tab,   "⏺ Recordings")
+        tabs.addTab(self.automation_tab,   "🤖 Automation")
+        tabs.addTab(self.secondscreen_tab, "🖥 Second Screen")
         self.setCentralWidget(tabs)
 
 

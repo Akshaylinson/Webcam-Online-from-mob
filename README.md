@@ -13,6 +13,7 @@ A full desktop product built on top of [scrcpy v5.0.1](https://github.com/Genymo
 | Session Recording | `gui/recording.py` | Record with timestamps via `--record`, browse saved recordings |
 | Phone as Webcam | `gui/webcam.py` | Stream phone camera to `/dev/videoX` via v4l2loopback |
 | App Testing Automation | `gui/automation.py` | Screenshot, ADB shell, APK install, package listing API |
+| Second Screen | `gui/secondscreen.py` | Use phone as a second/third/fourth monitor — drag windows, mouse crossover |
 
 ## Project Structure
 
@@ -27,7 +28,8 @@ scrcpy-linux-x86_64-v5.0.1/
 │   ├── dashboard.py         # Multi-device session manager
 │   ├── recording.py         # Session recording with timestamps
 │   ├── webcam.py            # Phone as webcam (v4l2)
-│   └── automation.py        # Testing hooks (screenshot, shell, APK)
+│   ├── automation.py        # Testing hooks (screenshot, shell, APK)
+│   └── secondscreen.py      # Phone as second monitor (xrandr + ffmpeg MJPEG)
 ├── scrcpy                   # ← download from official releases
 ├── adb                      # ← download from official releases
 └── scrcpy-server            # ← download from official releases
@@ -48,6 +50,15 @@ For the webcam feature, also install the v4l2loopback kernel module:
 ```bash
 sudo apt install v4l2loopback-dkms
 ```
+
+For the second screen feature:
+
+```bash
+sudo apt install xvfb xdotool ffmpeg
+```
+
+> **Wayland users (GNOME):** The second screen tab streams your desktop to the phone browser.
+> For full mouse crossover + drag windows, install [Orbiscreen](https://github.com/shadow-x78/orbiscreen) which uses the native Wayland virtual monitor API.
 
 ## Installation
 
@@ -70,6 +81,7 @@ python3 main.py
 - **Webcam** — stream phone camera into OBS, Zoom, or any v4l2-compatible app
 - **Recordings** — browse all saved session recordings
 - **Automation** — take screenshots, run ADB shell commands, install APKs, list packages
+- **Second Screen** — use your phone as a second/third/fourth monitor; drag windows onto it, mouse crosses over (X11 full support; Wayland streams to phone browser)
 
 ### CLI (still works)
 
