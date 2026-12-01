@@ -681,8 +681,13 @@ class AutomationTab(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("scrcpy Product Layer")
+        self.setWindowTitle("Droidcast")
         self.setMinimumSize(860, 600)
+
+        _icon_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "droidcast.png")
+        if os.path.exists(_icon_path):
+            from PyQt6.QtGui import QIcon
+            self.setWindowIcon(QIcon(_icon_path))
 
         self.devices_tab   = DevicesTab()
         self.dashboard_tab = DashboardTab()
@@ -708,6 +713,8 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("Droidcast")
+    app.setDesktopFileName("droidcast")
     app.setStyle("Fusion")
     window = MainWindow()
     window.show()

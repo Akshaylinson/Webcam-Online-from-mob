@@ -1,10 +1,12 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=scrcpy GUI
-Comment=Android mirroring, webcam, and device management
+Name=Droidcast
+GenericName=Android Mirror & Webcam
+Comment=Mirror, record, and stream your Android device
 Exec=/usr/bin/python3 /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/main.py
-Icon=/home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/scrcpy.png
+Icon=/home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/droidcast.png
 Terminal=false
-Categories=Utility;
+Categories=Utility;Video;
 StartupNotify=true
+StartupWMClass=Droidcast
