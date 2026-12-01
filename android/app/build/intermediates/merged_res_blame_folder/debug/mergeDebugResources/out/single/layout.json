@@ -1,0 +1,10 @@
+[
+    {
+        "merged": "com.droidcast.receiver.app-mergeDebugResources-30:/layout/activity_main.xml",
+        "source": "com.droidcast.receiver.app-main-33:/layout/activity_main.xml"
+    },
+    {
+        "merged": "/home/akshay-linson/.gradle/daemon/8.7/com.droidcast.receiver.app-mergeDebugResources-30:/layout/activity_main.xml",
+        "source": "/home/akshay-linson/.gradle/daemon/8.7/com.droidcast.receiver.app-main-33:/layout/activity_main.xml"
+    }
+]

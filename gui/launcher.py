@@ -677,60 +677,46 @@ class AutomationTab(QWidget):
         self._log(f"Found {len(pkgs)} packages:\n" + "\n".join(pkgs))
 
 
-# -- Second Screen Worker (runs off main thread) ------------------------------
+# ── Second Screen Worker ─────────────────────────────────────────────────────
 
 class SecondScreenWorker(QThread):
     log_line = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, width, height, position, port, fps):
+    def __init__(self, serial, width, height, fps, bitrate):
         super().__init__()
+        self.serial = serial
         self.width = width
         self.height = height
-        self.position = position
-        self.port = port
         self.fps = fps
+        self.bitrate = bitrate
 
     def run(self):
         import traceback
         try:
-            import gui.secondscreen as ss
-            self.log_line.emit("[1/3] Stopping any previous session...")
-            ss.stop_second_screen()
-
-            self.log_line.emit("[2/3] Starting Xvfb virtual framebuffer...")
-            vd = ss.VirtualDisplay(self.width, self.height, self.position)
-            free = vd._find_free_display()
-            self.log_line.emit(f"      -> free display slot: :{free}")
-            ok, msg = vd.start()
-            self.log_line.emit(f"      -> {msg}")
+            self.log_line.emit("Starting GNOME virtual display…")
+            ok, msg = secondscreen.start_second_screen(
+                serial=self.serial,
+                width=self.width,
+                height=self.height,
+                fps=self.fps,
+                bitrate_kbps=self.bitrate,
+            )
+            self.log_line.emit(f"      {msg}")
             if not ok:
                 self.finished.emit(False, msg)
                 return
-            ss._vd = vd
-
-            self.log_line.emit(f"[3/3] Starting ffmpeg MJPEG stream on port {self.port}...")
-            stream = ss.MJPEGStream(vd, port=self.port, fps=self.fps)
-            ok, url_or_err = stream.start()
-            self.log_line.emit(f"      -> {url_or_err}")
-            if not ok:
-                vd.stop()
-                self.finished.emit(False, url_or_err)
+            if msg == "NEEDS_INSTALL":
+                self.finished.emit(True, "NEEDS_INSTALL")
                 return
-            ss._stream = stream
-            wm_ok, wm_msg = ss.start_window_manager(vd.display_num)
-            self.log_line.emit(f"      WM: {wm_msg}")
-            ss.set_background(vd.display_num)
-            self.log_line.emit("      Background set")
-            self.log_line.emit("Stream running -- open the URL on your phone in Chrome")
-            self.finished.emit(True, url_or_err)
+            self.finished.emit(True, msg)
         except Exception:
             err = traceback.format_exc()
             self.log_line.emit(f"Exception:\n{err}")
             self.finished.emit(False, err.splitlines()[-1])
 
 
-# -- Second Screen Tab --------------------------------------------------------
+# ── Second Screen Tab ─────────────────────────────────────────────────────────
 
 class SecondScreenTab(QWidget):
 
@@ -738,243 +724,229 @@ class SecondScreenTab(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
 
-        session = secondscreen.get_session_type()
-        deps    = secondscreen.check_dependencies()
+        deps = secondscreen.check_dependencies()
+        missing = [k for k, v in deps.items() if not v]
 
-        if session == "x11":
-            banner_text  = "X11 session -- full second screen mode available. Mouse crosses over natively."
-            banner_color = "#1a3a1a"
-        else:
-            banner_text  = (
-                f"Wayland session ({os.environ.get('XDG_CURRENT_DESKTOP', '')}) -- "
-                "stream viewer mode (no native mouse crossover).\n"
-                "For full mouse crossover install Orbiscreen:\n"
-                "    sudo add-apt-repository ppa:shadow-x78/ppa -y\n"
-                "    sudo apt update && sudo apt install orbiscreen -y"
-            )
-            banner_color = "#3a2a00"
-
-        banner = QLabel(banner_text)
+        # Info banner
+        banner = QLabel(
+            "📱 Second Screen — streams your Linux desktop to the Droidcast Android app\n"
+            "Connect phone via USB or WiFi ADB. No browser, no URL needed."
+        )
         banner.setWordWrap(True)
-        banner.setStyleSheet(f"background:{banner_color}; padding:10px; border-radius:6px;")
+        banner.setStyleSheet("background:#1a2a1a; padding:10px; border-radius:6px;")
         layout.addWidget(banner)
 
-        missing = [k for k, v in deps.items() if not v]
         if missing:
             dep_label = QLabel(
-                f"Missing tools: {', '.join(missing)}\n"
-                f"Run: sudo apt install {' '.join(missing).replace('Xvfb', 'xvfb')}"
+                f"⚠ Missing: {', '.join(missing)} — "
+                f"run: sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-ugly gstreamer1.0-pipewire"
             )
             dep_label.setWordWrap(True)
             dep_label.setStyleSheet("background:#3a1a1a; padding:8px; border-radius:4px;")
             layout.addWidget(dep_label)
 
-        displays  = secondscreen.get_displays()
-        disp_text = "  ".join(
-            f"{d['name']} {d['w']}x{d['h']} @({d['x']},{d['y']})" for d in displays
-        ) or "No displays detected"
-        self.disp_label = QLabel(f"Current displays: {disp_text}")
-        self.disp_label.setStyleSheet("color:#aaa; font-size:11px;")
-        layout.addWidget(self.disp_label)
-
+        # Settings form
         form = QFormLayout()
         self.device_combo = DeviceCombo()
 
         self.res_combo = QComboBox()
         self.res_combo.addItems([
             "1080x1920  (portrait phone)",
-            "1920x1080  (landscape phone/tablet)",
-            "1200x2000  (large tablet portrait)",
-            "2560x1600  (large tablet landscape)",
+            "1920x1080  (landscape / tablet)",
             "720x1280   (small phone)",
+            "1200x2000  (large tablet portrait)",
         ])
-        self._resolutions = [(1080, 1920), (1920, 1080), (1200, 2000), (2560, 1600), (720, 1280)]
+        self._resolutions = [(1080,1920),(1920,1080),(720,1280),(1200,2000)]
 
-        self.pos_combo = QComboBox()
-        self.pos_combo.addItems(["Right of all screens", "Left of all screens",
-                                  "Above all screens",   "Below all screens"])
-        self._positions = ["right", "left", "above", "below"]
+        self.res_combo.setCurrentIndex(1)
 
         self.fps_combo = QComboBox()
-        self.fps_combo.addItems(["30", "24", "15", "60"])
+        self.fps_combo.addItems(["30", "60", "24", "15"])
 
-        self.port_input = QLineEdit("8080")
-        self.port_input.setFixedWidth(80)
+        self.bitrate_combo = QComboBox()
+        self.bitrate_combo.addItems(["4000", "8000", "2000", "1000"])
+        self.bitrate_combo.setEditable(True)
 
-        form.addRow("Phone Device:", self.device_combo)
-        form.addRow("Resolution:",   self.res_combo)
-        form.addRow("Position:",     self.pos_combo)
-        form.addRow("Stream FPS:",   self.fps_combo)
-        form.addRow("HTTP Port:",    self.port_input)
+        form.addRow("Device:",    self.device_combo)
+        form.addRow("Resolution:", self.res_combo)
+        form.addRow("FPS:",        self.fps_combo)
+        form.addRow("Bitrate (kbps):", self.bitrate_combo)
         layout.addLayout(form)
 
+        # Main control buttons
         btn_row = QHBoxLayout()
-        self.btn_start   = QPushButton("Start Second Screen")
-        self.btn_stop    = QPushButton("Stop")
-        btn_refresh_disp = QPushButton("Refresh Displays")
-        self.btn_start.clicked.connect(self._start)
-        self.btn_stop.clicked.connect(self._stop)
-        self.btn_stop.setEnabled(False)
-        btn_refresh_disp.clicked.connect(self._refresh_displays)
-        btn_row.addWidget(self.btn_start)
-        btn_row.addWidget(self.btn_stop)
-        btn_row.addWidget(btn_refresh_disp)
+        self.btn_toggle = QPushButton("▶ Start Second Screen")
+        btn_install     = QPushButton("📦 Install App on Phone")
+        self.btn_toggle.clicked.connect(self._toggle)
+        btn_install.clicked.connect(self._install_app)
+        btn_row.addWidget(self.btn_toggle)
+        btn_row.addWidget(btn_install)
         layout.addLayout(btn_row)
 
-        self.url_box = QGroupBox("Open this URL on your phone in Chrome")
-        url_layout = QHBoxLayout(self.url_box)
-        self.url_label = QLabel("--")
-        self.url_label.setFont(QFont("Monospace", 12))
-        self.url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        btn_copy = QPushButton("Copy")
-        btn_copy.clicked.connect(self._copy_url)
-        url_layout.addWidget(self.url_label)
-        url_layout.addWidget(btn_copy)
-        self.url_box.setVisible(False)
-        layout.addWidget(self.url_box)
+        # Quick-launch apps onto the virtual display
+        launch_box = QGroupBox("Launch a Desktop App")
+        launch_box.setToolTip("Drag the app window onto the phone display")
+        launch_layout = QVBoxLayout(launch_box)
+        info_label = QLabel(
+            "ℹ  Drag a window across the shared edge shown in GNOME Settings → Displays.\n"
+            "   Touch the phone to click or drag. Use Android Back for connection controls."
+        )
+        info_label.setWordWrap(True)
+        info_label.setStyleSheet("color:#aaddaa; font-size:11px;")
+        launch_layout.addWidget(info_label)
 
+        quick_row1 = QHBoxLayout()
+        for label, cmd in [
+            ("🌐 Chrome",   ["google-chrome", "--no-sandbox", "--disable-gpu"]),
+            ("🦊 Firefox",  ["firefox"]),
+            ("📁 Files",    ["nautilus", "--no-desktop"]),
+            ("💻 Terminal", ["xterm"]),
+        ]:
+            b = QPushButton(label)
+            b.clicked.connect(lambda _, c=cmd: self._quick_launch(c))
+            quick_row1.addWidget(b)
+        launch_layout.addLayout(quick_row1)
+
+        custom_row = QHBoxLayout()
+        self.custom_cmd = QLineEdit()
+        self.custom_cmd.setPlaceholderText("custom command, e.g. gedit or vlc")
+        btn_custom = QPushButton("▶ Run")
+        btn_custom.clicked.connect(self._launch_custom)
+        custom_row.addWidget(self.custom_cmd)
+        custom_row.addWidget(btn_custom)
+        launch_layout.addLayout(custom_row)
+        layout.addWidget(launch_box)
+
+        # Build instructions
+        build_box = QGroupBox("First-time setup — build the Android app")
+        build_layout = QVBoxLayout(build_box)
+        build_label = QLabel(
+            "Run once to build the Droidcast receiver APK:\n"
+            "  cd android && ./gradlew assembleDebug\n\n"
+            "Then click 'Install App on Phone' above (phone must be connected via USB)."
+        )
+        build_label.setFont(QFont("Monospace", 9))
+        build_label.setStyleSheet("color:#aaddaa;")
+        build_layout.addWidget(build_label)
+        btn_build = QPushButton("🔨 Build APK Now")
+        btn_build.clicked.connect(self._build_apk)
+        build_layout.addWidget(btn_build)
+        layout.addWidget(build_box)
+
+        # Log
         log_box = QGroupBox("Log")
         log_layout = QVBoxLayout(log_box)
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setFont(QFont("Monospace", 9))
-        self.log_output.setMinimumHeight(140)
+        self.log_output.setMinimumHeight(160)
         self.log_output.setStyleSheet("background:#111; color:#e0e0e0;")
-        btn_clear_log = QPushButton("Clear Log")
-        btn_clear_log.clicked.connect(self.log_output.clear)
+        btn_clear = QPushButton("Clear")
+        btn_clear.clicked.connect(self.log_output.clear)
         log_layout.addWidget(self.log_output)
-        log_layout.addWidget(btn_clear_log)
+        log_layout.addWidget(btn_clear)
         layout.addWidget(log_box)
 
-        self._current_url = ""
         self._worker = None
-
-        # -- App Launcher --------------------------------------------------
-        app_box = QGroupBox("Launch App on Second Screen")
-        app_layout = QVBoxLayout(app_box)
-
-        app_info = QLabel(
-            "Once the second screen is running, launch any app directly into it. "
-            "It will appear on your phone screen."
-        )
-        app_info.setWordWrap(True)
-        app_layout.addWidget(app_info)
-
-        preset_row = QHBoxLayout()
-        self.app_combo = QComboBox()
-        self.app_combo.addItems([
-            "Google Chrome",
-            "Firefox",
-            "Files (Nautilus)",
-            "Text Editor (gedit)",
-            "Terminal (xterm)",
-            "Calculator",
-            "Custom command...",
-        ])
-        self._app_cmds = [
-            ["google-chrome", "--new-window", "--window-size=1080,1920"],
-            ["firefox", "--new-window"],
-            ["nautilus", "--no-desktop"],
-            ["gedit"],
-            ["xterm"],
-            ["gnome-calculator"],
-            None,  # custom
-        ]
-        self.app_combo.currentIndexChanged.connect(self._on_app_selected)
-        preset_row.addWidget(QLabel("App:"))
-        preset_row.addWidget(self.app_combo, stretch=1)
-        app_layout.addLayout(preset_row)
-
-        custom_row = QHBoxLayout()
-        self.custom_cmd_input = QLineEdit()
-        self.custom_cmd_input.setPlaceholderText("e.g. code --new-window")
-        self.custom_cmd_input.setVisible(False)
-        custom_row.addWidget(self.custom_cmd_input)
-        app_layout.addLayout(custom_row)
-
-        btn_launch_app = QPushButton("Launch App on Phone Screen")
-        btn_launch_app.clicked.connect(self._launch_app)
-        app_layout.addWidget(btn_launch_app)
-
-        layout.addWidget(app_box)
+        self._running = False
 
     def on_devices_updated(self, devices: list):
         self.device_combo.populate(devices)
 
-    def _refresh_displays(self):
-        displays  = secondscreen.get_displays()
-        disp_text = "  ".join(
-            f"{d['name']} {d['w']}x{d['h']} @({d['x']},{d['y']})" for d in displays
-        ) or "No displays detected"
-        self.disp_label.setText(f"Current displays: {disp_text}")
-
     def _log(self, msg: str):
         self.log_output.append(msg)
         self.log_output.verticalScrollBar().setValue(
-            self.log_output.verticalScrollBar().maximum()
-        )
+            self.log_output.verticalScrollBar().maximum())
+
+    def _toggle(self):
+        if self._running:
+            self._stop()
+        else:
+            self._start()
 
     def _start(self):
+        serial = self.device_combo.selected_serial()
+        if not serial:
+            self._log("⚠ Select a device first")
+            return
         w, h = self._resolutions[self.res_combo.currentIndex()]
-        pos  = self._positions[self.pos_combo.currentIndex()]
-        fps  = int(self.fps_combo.currentText())
-        try:
-            port = int(self.port_input.text().strip())
-        except ValueError:
-            port = 8080
-
-        self._log(f"--- Starting {w}x{h} {pos} port={port} fps={fps} ---")
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(False)
-
-        self._worker = SecondScreenWorker(w, h, pos, port, fps)
+        fps = int(self.fps_combo.currentText())
+        bitrate = int(self.bitrate_combo.currentText())
+        self._log(f"--- Starting {w}x{h} @ {fps}fps {bitrate}kbps on {serial} ---")
+        self.btn_toggle.setEnabled(False)
+        self._worker = SecondScreenWorker(serial, w, h, fps, bitrate)
         self._worker.log_line.connect(self._log)
-        self._worker.finished.connect(self._on_finished)
+        self._worker.finished.connect(self._on_started)
         self._worker.start()
 
-    def _on_finished(self, ok: bool, result: str):
-        if ok:
-            self._current_url = result
-            self.url_label.setText(result)
-            self.url_box.setVisible(True)
-            self.btn_stop.setEnabled(True)
-            self._log(f"URL: {result}")
-        else:
-            self.btn_start.setEnabled(True)
-            self._log(f"FAILED: {result}")
+    def _on_started(self, ok: bool, msg: str):
+        self.btn_toggle.setEnabled(True)
+        if not ok:
+            self._log(f"❌ Failed: {msg}")
+            return
+        if msg == "NEEDS_INSTALL":
+            self._log("⚠ Droidcast app not installed on phone.")
+            self._log("  Click 'Install App on Phone' then 'Start Second Screen' again.")
+            secondscreen.stop_second_screen()
+            return
+        self._running = True
+        self.btn_toggle.setText("⏹ Stop Second Screen")
+        self._log(f"✅ {msg}")
+        self._log("Receiver opened. Connection controls hide when the first frame appears.")
 
     def _stop(self):
-        self._log("--- Stopping second screen ---")
+        self._log("--- Stopping ---")
         secondscreen.stop_second_screen()
-        self.url_box.setVisible(False)
-        self.btn_start.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-        self._refresh_displays()
+        self._running = False
+        self.btn_toggle.setText("▶ Start Second Screen")
         self._log("Stopped.")
 
-    def _on_app_selected(self, index: int):
-        self.custom_cmd_input.setVisible(index == len(self._app_cmds) - 1)
+    def _install_app(self):
+        serial = self.device_combo.selected_serial()
+        if not serial:
+            self._log("⚠ Select a device first")
+            return
+        self._log(f"Installing Droidcast app on {serial}…")
+        ok, msg = secondscreen.install_app(serial)
+        self._log(f"{'✅' if ok else '❌'} {msg}")
 
-    def _launch_app(self):
+    def _build_apk(self):
+        android_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "android")
+        self._log(f"Building APK in {android_dir}…")
+        self._log("This downloads Gradle on first run — may take 2-3 minutes.")
+        def _build():
+            try:
+                proc = subprocess.Popen(
+                    ["./gradlew", "assembleDebug"],
+                    cwd=android_dir,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True
+                )
+                for line in proc.stdout:
+                    self.log_output.append(line.rstrip())
+                proc.wait()
+                if proc.returncode == 0:
+                    self.log_output.append("✅ APK built successfully — click 'Install App on Phone'")
+                else:
+                    self.log_output.append(f"❌ Build failed (exit {proc.returncode})")
+            except Exception as e:
+                self.log_output.append(f"❌ {e}")
+        threading.Thread(target=_build, daemon=True).start()
+
+    def _quick_launch(self, cmd: list):
         dn = secondscreen.get_display_num()
         if dn is None:
-            self._log("Second screen is not running -- start it first")
+            self._log("⚠ Start second screen first, then launch apps")
             return
-        idx = self.app_combo.currentIndex()
-        cmd = self._app_cmds[idx]
-        if cmd is None:
-            raw = self.custom_cmd_input.text().strip()
-            if not raw:
-                self._log("Enter a custom command first")
-                return
-            cmd = raw.split()
-        self._log(f"Launching {cmd[0]} on display :{dn}...")
         secondscreen.launch_app_in_display(dn, cmd)
-        self._log(f"  -> {' '.join(cmd)} launched")
+        self._log(f"Launched: {' '.join(cmd)}")
 
-    def _copy_url(self):
-        QApplication.clipboard().setText(self._current_url)
-        self._log(f"Copied: {self._current_url}")
+    def _launch_custom(self):
+        cmd_str = self.custom_cmd.text().strip()
+        if not cmd_str:
+            return
+        self._quick_launch(cmd_str.split())
 
 # ── Main Window ──────────────────────────────────────────────────────────────
 

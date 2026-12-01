@@ -1,0 +1,12 @@
+R_DEF: Internal format may change without notice
+local
+drawable ic_launcher
+id btnConnect
+id etInputPort
+id etPort
+id overlayUi
+id surfaceView
+id tvStatus
+layout activity_main
+string app_name
+style Theme.DroidcastReceiver

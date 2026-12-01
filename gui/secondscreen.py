@@ -1,519 +1,455 @@
 """
-secondscreen.py — Phone as a second/third/fourth monitor for DroidCast
+secondscreen.py — DroidCast Second Screen
 
-How it works:
-  1. Detect session type (X11 / Wayland)
-  2. On X11: use xrandr to add a virtual monitor positioned next to existing displays
-     On Wayland/GNOME: use Xvfb on a side display + XWayland bridge (best effort)
-  3. ffmpeg captures that virtual display region and streams MJPEG over HTTP
-  4. Phone opens http://<host-ip>:<port> in Chrome full-screen → sees the monitor
-  5. Mouse events on the phone side are NOT needed — the mouse crosses over
-     naturally because Linux sees it as a real monitor in the layout
-
-Requirements (auto-checked):
-  X11 path  : xrandr, ffmpeg, xdotool, xf86-video-dummy (or Xvfb)
-  Wayland   : Xvfb + ffmpeg (partial — no native mouse crossover)
+Architecture:
+  Mutter RecordVirtual  → creates virtual monitor inside GNOME, no kernel module
+  PipeWire node         → GStreamer pipewiresrc → H.264 TCP :9765
+  ADB reverse tunnel    → Android app decodes + displays fullscreen
+  Touch on phone        → TCP :9766 → Mutter RemoteDesktop pointer injection
 """
 
-import subprocess
-import threading
-import socket
-import os
-import re
-import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import logging, subprocess, threading, socket, time, struct
 from pathlib import Path
 
-# ── helpers ──────────────────────────────────────────────────────────────────
-
-def get_session_type() -> str:
-    return os.environ.get("XDG_SESSION_TYPE", "unknown").lower()
-
-
-def get_lan_ip() -> str:
-    try:
-        result = subprocess.run(
-            ["ip", "route", "get", "1.1.1.1"],
-            capture_output=True, text=True, timeout=3
-        )
-        m = re.search(r"src (\d+\.\d+\.\d+\.\d+)", result.stdout)
-        return m.group(1) if m else "127.0.0.1"
-    except Exception:
-        return "127.0.0.1"
+ADB        = str(Path(__file__).parent.parent / "adb")
+APK_PATH   = str(Path(__file__).parent.parent / "android" / "app" / "build" /
+               "outputs" / "apk" / "debug" / "app-debug.apk")
+PACKAGE    = "com.droidcast.receiver"
+VIDEO_PORT = 9765
+INPUT_PORT = 9766
 
 
-def get_connected_displays() -> list[dict]:
-    """Return list of {name, w, h, x, y} for each connected display."""
-    try:
-        out = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=5).stdout
-    except Exception:
-        return []
-    displays = []
-    for line in out.splitlines():
-        m = re.match(r"(\S+) connected.*?(\d+)x(\d+)\+(\d+)\+(\d+)", line)
-        if m:
-            displays.append({
-                "name": m.group(1),
-                "w": int(m.group(2)), "h": int(m.group(3)),
-                "x": int(m.group(4)), "y": int(m.group(5)),
-            })
-    return displays
-
-
-def _rightmost_x(displays: list[dict]) -> int:
-    if not displays:
-        return 1920
-    return max(d["x"] + d["w"] for d in displays)
-
+# ── helpers ───────────────────────────────────────────────────────────────────
 
 def check_dependencies() -> dict[str, bool]:
-    def has(cmd): return subprocess.run(
-        ["which", cmd], capture_output=True).returncode == 0
-    return {
-        "ffmpeg":   has("ffmpeg"),
-        "xrandr":   has("xrandr"),
-        "Xvfb":     has("Xvfb"),
-        "xdotool":  has("xdotool"),
-    }
+    try:
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+        Gst.init(None)
+    except (ImportError, ValueError):
+        return {"GStreamer Python bindings": False}
+    return {name: Gst.ElementFactory.find(name) is not None
+            for name in ("pipewiresrc", "videorate", "videoconvert", "x264enc", "appsink")}
 
 
-# ── virtual display ───────────────────────────────────────────────────────────
+def _adb(args: list[str], serial: str = "", timeout: int = 15) -> tuple[int, str]:
+    cmd = [ADB] + (["-s", serial] if serial else []) + args
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return -1, f"adb timed out after {timeout}s"
 
-class VirtualDisplay:
-    """
-    Creates a virtual framebuffer (Xvfb) and, on X11, adds it to the
-    display layout via xrandr so the mouse can cross into it.
-    """
 
-    def __init__(self, width: int, height: int, position: str = "right"):
-        self.width = width
-        self.height = height
-        self.position = position          # right | left | above | below
-        self.display_num = 99             # :99
-        self.display_name = "VIRTUAL1"
-        self._xvfb_proc: subprocess.Popen | None = None
-        self.active = False
-        self._x_offset = 0
-        self._y_offset = 0
+# ── ADB tunnel ────────────────────────────────────────────────────────────────
 
-    def start(self) -> tuple[bool, str]:
-        session = get_session_type()
+def setup_adb_tunnel(serial: str) -> tuple[bool, str]:
+    installed = []
+    for port in [VIDEO_PORT, INPUT_PORT]:
+        rc, msg = _adb(["reverse", f"tcp:{port}", f"tcp:{port}"], serial)
+        if rc != 0:
+            for previous in installed:
+                _adb(["reverse", "--remove", f"tcp:{previous}"], serial)
+            return False, f"adb reverse tcp:{port} failed: {msg}"
+        installed.append(port)
+    return True, "ADB tunnel ready"
 
-        if session == "x11":
-            return self._start_x11()
-        else:
-            # Wayland: start Xvfb on :99, stream from it
-            # No native mouse crossover — but stream works
-            return self._start_xvfb_only()
 
-    def _start_x11(self) -> tuple[bool, str]:
-        """
-        X11 path: add a dummy output via xrandr so GNOME/X11 sees a real
-        second monitor. Mouse crosses over natively.
-        """
-        displays = get_connected_displays()
-        if not displays:
-            return False, "No displays detected via xrandr"
+def teardown_adb_tunnel(serial: str):
+    for port in [VIDEO_PORT, INPUT_PORT]:
+        _adb(["reverse", "--remove", f"tcp:{port}"], serial)
 
-        # Calculate position for the new virtual display
-        if self.position == "right":
-            self._x_offset = _rightmost_x(displays)
-            self._y_offset = 0
-        elif self.position == "left":
-            self._x_offset = -self.width
-            self._y_offset = 0
-        elif self.position == "above":
-            self._x_offset = 0
-            self._y_offset = -self.height
-        else:  # below
-            self._x_offset = 0
-            self._y_offset = max(d["y"] + d["h"] for d in displays)
 
-        mode_name = f"DROIDCAST_{self.width}x{self.height}"
+# ── APK management ────────────────────────────────────────────────────────────
 
-        # Create modeline
+def is_app_installed(serial: str) -> bool:
+    _, out = _adb(["shell", "pm", "list", "packages", PACKAGE], serial)
+    return PACKAGE in out
+
+
+def install_app(serial: str) -> tuple[bool, str]:
+    if not Path(APK_PATH).exists():
+        return False, "APK not found — build with: cd android && ./gradlew assembleDebug"
+    rc, msg = _adb(["install", "-r", APK_PATH], serial, timeout=60)
+    return rc == 0, msg
+
+
+def launch_app(serial: str, width: int = 1920, height: int = 1080):
+    rc, msg = _adb(["shell", "am", "start", "-W", "--activity-single-top",
+          "--ei", "width", str(width),
+          "--ei", "height", str(height),
+          "-n", f"{PACKAGE}/.MainActivity"], serial)
+    return rc == 0 and "Error:" not in msg, msg
+
+
+# ── Mutter ScreenCast: RecordVirtual ─────────────────────────────────────────
+
+class MutterVirtualScreen:
+    """Share one Mutter session between the virtual output and absolute input."""
+
+    def __init__(self):
+        self._bus = None
+        self._remote = None
+        self._loop = None
+        self._loop_thread = None
+        self.node_id = None
+        self._stream_path = None
+
+    def start(self, width: int, height: int) -> tuple[bool, str]:
+        self.width, self.height = width, height
         try:
-            cvt = subprocess.run(
-                ["cvt", str(self.width), str(self.height), "60"],
-                capture_output=True, text=True, timeout=5
-            )
-            modeline = re.search(r"Modeline\s+(.+)", cvt.stdout)
-            if not modeline:
-                return False, "cvt failed to generate modeline"
-            mode_args = modeline.group(1).strip().split()
-            mode_name_cvt = mode_args[0].strip('"')
+            import dbus
+            import dbus.mainloop.glib
+            from gi.repository import GLib
 
-            subprocess.run(["xrandr", "--newmode"] + mode_args, capture_output=True)
-            subprocess.run(
-                ["xrandr", "--addmode", "VIRTUAL1", mode_name_cvt],
-                capture_output=True
-            )
-            subprocess.run([
-                "xrandr", "--output", "VIRTUAL1", "--mode", mode_name_cvt,
-                "--pos", f"{self._x_offset}x{self._y_offset}"
-            ], check=True, capture_output=True)
+            self._bus = dbus.SessionBus(private=True, mainloop=dbus.mainloop.glib.DBusGMainLoop())
+            self._loop = GLib.MainLoop()
+            self._loop_thread = threading.Thread(target=self._loop.run, daemon=True)
+            self._loop_thread.start()
 
-            self.active = True
-            return True, (
-                f"Virtual monitor added at position {self._x_offset},{self._y_offset} "
-                f"({self.width}x{self.height}) — move your mouse to the "
-                f"{'right' if self.position == 'right' else self.position} edge to cross over"
-            )
-        except subprocess.CalledProcessError as e:
-            # VIRTUAL1 not available — fall back to Xvfb
-            return self._start_xvfb_only()
+            def interface(name, path, suffix=""):
+                return dbus.Interface(self._bus.get_object(name, path), name + suffix)
 
-    def _find_free_display(self) -> int:
-        """Find a display number that has no lock file and no running Xvfb."""
-        for n in range(10, 100):
-            lock = Path(f"/tmp/.X{n}-lock")
-            if not lock.exists():
-                return n
-            # Lock exists — check if the PID inside is still alive
-            try:
-                pid = int(lock.read_text().strip())
-                os.kill(pid, 0)   # raises if dead
-            except (ValueError, ProcessLookupError, PermissionError):
-                # Stale lock — remove it
-                try:
-                    lock.unlink()
-                    sock = Path(f"/tmp/.X11-unix/X{n}")
-                    if sock.exists():
-                        sock.unlink()
-                    return n
-                except Exception:
-                    continue
-        return 50  # fallback
+            rd = "org.gnome.Mutter.RemoteDesktop"
+            sc = "org.gnome.Mutter.ScreenCast"
+            remote_path = interface(rd, "/org/gnome/Mutter/RemoteDesktop").CreateSession()
+            self._remote = interface(rd, remote_path, ".Session")
+            session_id = self._remote.Get(rd + ".Session", "SessionId",
+                                          dbus_interface=dbus.PROPERTIES_IFACE)
+            cast_path = interface(sc, "/org/gnome/Mutter/ScreenCast").CreateSession(
+                {"remote-desktop-session-id": session_id})
+            cast = interface(sc, cast_path, ".Session")
+            self._stream_path = cast.RecordVirtual(
+                {"cursor-mode": dbus.UInt32(1), "is-platform": dbus.Boolean(True)})
+            ready = threading.Event()
 
-    def _start_xvfb_only(self) -> tuple[bool, str]:
-        """
-        Wayland / fallback path: Xvfb virtual framebuffer.
-        Stream works, but mouse does NOT cross over natively.
-        """
-        try:
-            self.display_num = self._find_free_display()
-            self._xvfb_proc = subprocess.Popen(
-                ["Xvfb", f":{self.display_num}",
-                 "-screen", "0", f"{self.width}x{self.height}x24",
-                 "-ac"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE
-            )
-            # Wait up to 3s for Xvfb to be ready
-            for _ in range(30):
-                time.sleep(0.1)
-                if self._xvfb_proc.poll() is not None:
-                    err = self._xvfb_proc.stderr.read().decode(errors="replace").strip()
-                    return False, f"Xvfb failed to start (display :{self.display_num}): {err}"
-                if Path(f"/tmp/.X11-unix/X{self.display_num}").exists():
-                    break  # socket is up — ready
+            def node_added(node_id):
+                self.node_id = int(node_id)
+                ready.set()
 
-            if self._xvfb_proc.poll() is not None:
-                err = self._xvfb_proc.stderr.read().decode(errors="replace").strip()
-                return False, f"Xvfb exited: {err}"
+            interface(sc, self._stream_path, ".Stream").connect_to_signal(
+                "PipeWireStreamAdded", node_added)
+            self._remote.Start()
+            if not ready.wait(5):
+                raise RuntimeError("Timed out waiting for Mutter's PipeWire node")
+            return True, f"Virtual monitor ready — PipeWire node {self.node_id}"
+        except Exception as e:
+            self.stop()
+            return False, f"Could not create the virtual monitor: {e}"
 
-            self._x_offset = 0
-            self._y_offset = 0
-            self.active = True
-            return True, (
-                f"Virtual framebuffer started at :{self.display_num} "
-                f"({self.width}x{self.height}). "
-                "Note: on Wayland, mouse does not cross over automatically. "
-                "Open the stream URL on your phone to see this display."
-            )
-        except FileNotFoundError:
-            return False, "Xvfb not installed. Run: sudo apt install xvfb"
+    def move_and_click(self, action: int, x: float, y: float, phone_w: int, phone_h: int):
+        if action not in (0, 1, 2) or min(phone_w, phone_h) <= 0:
+            return
+        ax = max(0, min(self.width - 1, x * self.width / phone_w))
+        ay = max(0, min(self.height - 1, y * self.height / phone_h))
+        self._remote.NotifyPointerMotionAbsolute(self._stream_path, ax, ay)
+        if action != 2:
+            self._remote.NotifyPointerButton(0x110, action == 1)  # Linux BTN_LEFT
+
+    def release_button(self):
+        self._remote.NotifyPointerButton(0x110, False)
 
     def stop(self):
-        if self._xvfb_proc and self._xvfb_proc.poll() is None:
-            self._xvfb_proc.terminate()
-        # Remove xrandr virtual output if on X11
-        if get_session_type() == "x11":
-            subprocess.run(
-                ["xrandr", "--output", "VIRTUAL1", "--off"],
-                capture_output=True
-            )
-        self.active = False
-
-    @property
-    def capture_display(self) -> str:
-        """The display+offset string for ffmpeg -i argument."""
-        if get_session_type() == "x11":
-            return f":0+{self._x_offset},{self._y_offset}"
-        return f":{self.display_num}+0,0"
-
-    @property
-    def capture_size(self) -> str:
-        return f"{self.width}x{self.height}"
+        try:
+            if self._remote:
+                self._remote.Stop()
+        except Exception:
+            pass
+        if self._loop:
+            self._loop.quit()
+        if self._loop_thread:
+            self._loop_thread.join(timeout=1)
+        if self._bus:
+            self._bus.close()
+        self._remote = self._bus = None
 
 
-# ── MJPEG HTTP stream ─────────────────────────────────────────────────────────
-
-class MJPEGStream:
-    """
-    Captures a display region with ffmpeg and serves it as MJPEG over HTTP.
-    Phone opens http://<ip>:<port> in Chrome — no app needed.
-    """
-
-    def __init__(self, virtual_display: VirtualDisplay, port: int = 8080,
-                 fps: int = 30, quality: int = 5):
-        self.vd = virtual_display
-        self.port = port
+class H264Server:
+    def __init__(self, node_id, fps, bitrate_kbps, out_w, out_h):
+        self.node_id = node_id
         self.fps = fps
-        self.quality = quality          # ffmpeg qscale: 2=best, 31=worst
-        self._ffmpeg_proc: subprocess.Popen | None = None
-        self._server: HTTPServer | None = None
-        self._server_thread: threading.Thread | None = None
-        self._frame_lock = threading.Lock()
-        self._latest_frame: bytes = b""
+        self.bitrate_kbps = bitrate_kbps
+        self.width, self.height = out_w, out_h
+        self._server_sock = None
+        self._pipeline = None
+        self._clients = {}
+        self._lock = threading.Lock()
         self._running = False
+        self._reader = None
+        self._acceptor = None
 
     def start(self) -> tuple[bool, str]:
-        if not self.vd.active:
-            return False, "Virtual display not started"
-
-        # Start ffmpeg → pipe raw MJPEG frames
-        env = os.environ.copy()
-        env["DISPLAY"] = f":{self.vd.display_num}" if get_session_type() != "x11" else ":0"
-
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-f", "x11grab",
-            "-r", str(self.fps),
-            "-s", self.vd.capture_size,
-            "-i", self.vd.capture_display,
-            "-vf", f"scale={self.vd.width}:{self.vd.height}",
-            "-vcodec", "mjpeg",
-            "-q:v", str(self.quality),
-            "-f", "mjpeg",
-            "pipe:1"
-        ]
-
         try:
-            self._ffmpeg_proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env
-            )
-        except FileNotFoundError:
-            return False, "ffmpeg not found. Run: sudo apt install ffmpeg"
+            import gi
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+            self._server_sock = socket.create_server(("127.0.0.1", VIDEO_PORT))
+            self._server_sock.settimeout(0.5)
+            # Mutter negotiates the virtual monitor size with PipeWire. Its source
+            # is variable-rate, including long periods showing a static desktop.
+            self._pipeline = Gst.parse_launch(
+                f"pipewiresrc path={self.node_id} do-timestamp=true keepalive-time=100 "
+                f"! video/x-raw,width={self.width},height={self.height},framerate=0/1,"
+                f"max-framerate={self.fps}/1 ! videorate ! video/x-raw,framerate={self.fps}/1 "
+                f"! videoconvert ! video/x-raw,format=I420 ! x264enc bitrate={self.bitrate_kbps} "
+                f"speed-preset=ultrafast tune=zerolatency key-int-max={self.fps} "
+                "! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au "
+                "! appsink name=video sync=false max-buffers=2")
+            self._pipeline.set_state(Gst.State.PLAYING)
+            sink = self._pipeline.get_by_name("video")
+            sample = sink.emit("try-pull-sample", 5 * Gst.SECOND)
+            if sample is None:
+                error = self._pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR)
+                raise RuntimeError(error.parse_error()[0].message if error else
+                                   "Timed out waiting for the first virtual monitor frame")
+            self._running = True
+            self._acceptor = threading.Thread(target=self._accept_loop, daemon=True)
+            self._reader = threading.Thread(target=self._read_gst, args=(sink, Gst), daemon=True)
+            self._acceptor.start()
+            self._reader.start()
+            return True, "Capturing the virtual monitor"
+        except Exception as e:
+            self.stop()
+            return False, f"Could not start screen capture: {e}"
 
-        self._running = True
-
-        # Thread to read ffmpeg frames
-        threading.Thread(target=self._read_frames, daemon=True).start()
-
-        # Start HTTP server
-        stream = self
-
-        class ReuseHTTPServer(HTTPServer):
-            allow_reuse_address = True
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a): pass  # silence access logs
-
-            def do_GET(self):
-                if self.path == "/stream":
-                    self.send_response(200)
-                    self.send_header("Content-Type",
-                                     "multipart/x-mixed-replace; boundary=frame")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.end_headers()
-                    try:
-                        while stream._running:
-                            with stream._frame_lock:
-                                frame = stream._latest_frame
-                            if frame:
-                                self.wfile.write(
-                                    b"--frame\r\n"
-                                    b"Content-Type: image/jpeg\r\n\r\n"
-                                    + frame + b"\r\n"
-                                )
-                            time.sleep(1 / stream.fps)
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
-                else:
-                    # Root page — auto-opens the stream full screen
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html")
-                    self.end_headers()
-                    html = f"""<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DroidCast Second Screen</title>
-  <style>
-    * {{ margin:0; padding:0; background:#000; }}
-    body {{ display:flex; justify-content:center; align-items:center;
-            width:100vw; height:100vh; overflow:hidden; }}
-    img  {{ width:100vw; height:100vh; object-fit:contain; }}
-  </style>
-</head>
-<body>
-  <img src="/stream" />
-  <script>
-    // Keep screen awake
-    if ('wakeLock' in navigator) navigator.wakeLock.request('screen');
-    // Full screen on tap
-    document.body.addEventListener('click', () => {{
-      if (document.fullscreenElement) document.exitFullscreen();
-      else document.documentElement.requestFullscreen();
-    }});
-  </script>
-</body>
-</html>"""
-                    self.wfile.write(html.encode())
-
-        try:
-            self._server = ReuseHTTPServer(("0.0.0.0", self.port), Handler)
-            self._server_thread = threading.Thread(
-                target=self._server.serve_forever, daemon=True
-            )
-            self._server_thread.start()
-        except OSError as e:
-            return False, f"Could not start HTTP server on port {self.port}: {e}"
-
-        ip = get_lan_ip()
-        return True, f"http://{ip}:{self.port}"
-
-    def _read_frames(self):
-        """Read MJPEG frames from ffmpeg stdout."""
-        buf = b""
-        while self._running and self._ffmpeg_proc:
-            chunk = self._ffmpeg_proc.stdout.read(65536)
-            if not chunk:
+    def _accept_loop(self):
+        while self._running:
+            try:
+                conn, _ = self._server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
                 break
-            buf += chunk
-            # Find complete JPEG frames (SOI=FFD8, EOI=FFD9)
-            while True:
-                start = buf.find(b"\xff\xd8")
-                end   = buf.find(b"\xff\xd9", start + 2)
-                if start == -1 or end == -1:
+            conn.settimeout(2)
+            with self._lock:
+                self._clients[conn] = False  # wait for a keyframe with SPS/PPS
+
+    def _read_gst(self, sink, gst):
+        while self._running:
+            sample = sink.emit("try-pull-sample", gst.SECOND)
+            if sample is None:
+                if sink.get_property("eos") or self._pipeline.get_bus().pop_filtered(gst.MessageType.ERROR):
                     break
-                frame = buf[start:end + 2]
-                with self._frame_lock:
-                    self._latest_frame = frame
-                buf = buf[end + 2:]
+                continue
+            buf = sample.get_buffer()
+            keyframe = not buf.has_flags(gst.BufferFlags.DELTA_UNIT)
+            with self._lock:
+                clients = list(self._clients.items())
+            packet = None
+            for conn, started in clients:
+                if not started and not keyframe:
+                    continue
+                if packet is None:
+                    size = buf.get_size()
+                    packet = struct.pack(">I", size) + buf.extract_dup(0, size)
+                try:
+                    conn.sendall(packet)
+                    if not started:
+                        with self._lock:
+                            self._clients[conn] = True
+                except OSError:
+                    with self._lock:
+                        self._clients.pop(conn, None)
+                    conn.close()
+        self._running = False
+        self._close_clients()
+
+    def _close_clients(self):
+        with self._lock:
+            for conn in self._clients:
+                conn.close()
+            self._clients.clear()
 
     def stop(self):
         self._running = False
-        if self._ffmpeg_proc and self._ffmpeg_proc.poll() is None:
-            self._ffmpeg_proc.terminate()
-            self._ffmpeg_proc = None
-        if self._server:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
+        if self._server_sock:
+            self._server_sock.close()
+        if self._acceptor:
+            self._acceptor.join()
+        if self._reader:
+            self._reader.join()
+        self._close_clients()
+        if self._pipeline:
+            from gi.repository import Gst
+            self._pipeline.set_state(Gst.State.NULL)
 
 
-# ── window manager + app launcher ────────────────────────────────────────────
+# ── Touch input receiver ──────────────────────────────────────────────────────
 
-_wm_proc: subprocess.Popen | None = None
+class InputReceiver:
+    def __init__(self, remote_desktop: MutterVirtualScreen):
+        self._thread = None
+        self._rd = remote_desktop
+        self._server_sock: socket.socket | None = None
+        self._running = False
+
+    def start(self) -> tuple[bool, str]:
+        try:
+            self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._server_sock.bind(("127.0.0.1", INPUT_PORT))
+            self._server_sock.listen(1)
+            self._server_sock.settimeout(0.5)
+        except OSError as e:
+            return False, f"Cannot bind input port: {e}"
+        self._running = True
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+        return True, f"Input receiver on port {INPUT_PORT}"
+
+    def _accept_loop(self):
+        while self._running:
+            try:
+                conn, _ = self._server_sock.accept()
+                self._handle(conn)
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+
+    def _handle(self, conn: socket.socket):
+        pressed = False
+        try:
+            conn.settimeout(0.5)
+            buf = b""
+            while self._running:
+                try:
+                    data = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    action, x, y, pw, ph = line.split(b",")
+                    action = int(action)
+                    self._rd.move_and_click(action, float(x), float(y), int(pw), int(ph))
+                    if action in (0, 1):
+                        pressed = action == 1
+                if len(buf) > 256:
+                    break
+        except Exception:
+            logging.exception("Phone pointer input interrupted")
+        finally:
+            conn.close()
+            if pressed:
+                self._rd.release_button()
+
+    def stop(self):
+        self._running = False
+        if self._server_sock:
+            try: self._server_sock.close()
+            except Exception: pass
+
+        if self._thread:
+            self._thread.join()
+
+
+# ── App launcher ──────────────────────────────────────────────────────────────
+
 _app_procs: list[subprocess.Popen] = []
 
 
-def _display_env(display_num: int) -> dict:
-    env = os.environ.copy()
-    env["DISPLAY"] = f":{display_num}"
-    return env
-
-
-def start_window_manager(display_num: int) -> tuple[bool, str]:
-    """Start openbox (or fallback) inside the virtual display."""
-    global _wm_proc
-    # Try openbox first, then fluxbox, then twm
-    for wm in ["openbox", "fluxbox", "twm", "fvwm"]:
-        if subprocess.run(["which", wm], capture_output=True).returncode == 0:
-            _wm_proc = subprocess.Popen(
-                [wm], env=_display_env(display_num),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-            time.sleep(0.5)
-            if _wm_proc.poll() is None:
-                return True, f"{wm} started on :{display_num}"
-    return False, "No window manager found. Run: sudo apt install openbox"
-
-
-def launch_app_in_display(display_num: int, cmd: list[str]) -> subprocess.Popen:
-    """Launch any app inside the virtual display."""
-    proc = subprocess.Popen(
-        cmd, env=_display_env(display_num),
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
+def launch_app_in_display(_unused: int, cmd: list[str]) -> subprocess.Popen:
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _app_procs.append(proc)
     return proc
 
 
-def set_background(display_num: int, color: str = "#1a1a2e"):
-    """Fill the virtual display background with a solid color using xdotool/xsetroot."""
-    env = _display_env(display_num)
-    subprocess.run(["xsetroot", "-solid", color], env=env,
-                   capture_output=True)
-
-
 def stop_apps():
-    global _wm_proc, _app_procs
+    global _app_procs
     for p in _app_procs:
         if p.poll() is None:
             p.terminate()
     _app_procs.clear()
-    if _wm_proc and _wm_proc.poll() is None:
-        _wm_proc.terminate()
-    _wm_proc = None
 
 
-# ── public API used by the GUI tab ───────────────────────────────────────────
+# ── Public API ────────────────────────────────────────────────────────────────
 
-_vd: VirtualDisplay | None = None
-_stream: MJPEGStream | None = None
+_server: H264Server | None = None
+_input_rx: InputReceiver | None = None
+_virtual_screen: MutterVirtualScreen | None = None
+_active_serial: str = ""
 
 
 def start_second_screen(
-    width: int = 1080,
-    height: int = 1920,
-    position: str = "right",
-    port: int = 8080,
+    serial: str,
+    width: int = 1920,
+    height: int = 1080,
     fps: int = 30,
+    bitrate_kbps: int = 4000,
 ) -> tuple[bool, str]:
-    global _vd, _stream
+    global _server, _input_rx, _virtual_screen, _active_serial
 
     stop_second_screen()
 
-    _vd = VirtualDisplay(width, height, position)
-    ok, msg = _vd.start()
+    if not is_app_installed(serial):
+        return True, "NEEDS_INSTALL"
+
+    _virtual_screen = MutterVirtualScreen()
+    ok, msg = _virtual_screen.start(width, height)
     if not ok:
         return False, msg
+    node_id = _virtual_screen.node_id
 
-    # Start window manager so apps have a desktop to live in
-    wm_ok, wm_msg = start_window_manager(_vd.display_num)
-    set_background(_vd.display_num)
-
-    _stream = MJPEGStream(_vd, port=port, fps=fps)
-    ok, url_or_err = _stream.start()
+    ok, msg = setup_adb_tunnel(serial)
     if not ok:
-        _vd.stop()
-        return False, url_or_err
+        _virtual_screen.stop()
+        return False, msg
+    _active_serial = serial
 
-    return True, url_or_err
+    _server = H264Server(node_id, fps=fps, bitrate_kbps=bitrate_kbps,
+                         out_w=width, out_h=height)
+    ok, msg = _server.start()
+    if not ok:
+        stop_second_screen()
+        return False, msg
+
+    _input_rx = InputReceiver(_virtual_screen)
+    ok, msg = _input_rx.start()
+    if not ok:
+        stop_second_screen()
+        return False, msg
+
+    ok, msg = launch_app(serial, width=width, height=height)
+    if not ok:
+        stop_second_screen()
+        return False, f"Could not open receiver: {msg}"
+
+    return True, (
+        f"✅ Virtual monitor ready ({width}x{height}) — "
+        f"drag any window onto it. Phone shows that monitor."
+    )
 
 
 def stop_second_screen():
-    global _vd, _stream
+    global _server, _input_rx, _virtual_screen, _active_serial
     stop_apps()
-    if _stream:
-        _stream.stop()
-        _stream = None
-        time.sleep(0.5)  # allow OS to release the port
-    if _vd:
-        _vd.stop()
-        _vd = None
+    if _server:
+        _server.stop()
+        _server = None
+    if _input_rx:
+        _input_rx.stop()
+        _input_rx = None
+    if _virtual_screen:
+        _virtual_screen.stop()
+        _virtual_screen = None
+    if _active_serial:
+        teardown_adb_tunnel(_active_serial)
+        _active_serial = ""
+    time.sleep(0.2)
 
 
 def is_running() -> bool:
-    return _stream is not None and _stream._running
+    return _server is not None and _server._running
 
 
 def get_display_num() -> int | None:
-    return _vd.display_num if _vd and _vd.active else None
+    return 0 if is_running() else None
 
 
 def get_displays() -> list[dict]:
-    return get_connected_displays()
+    return []

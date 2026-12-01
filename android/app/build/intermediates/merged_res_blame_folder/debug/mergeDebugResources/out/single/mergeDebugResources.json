@@ -1,0 +1,14 @@
+[
+    {
+        "merged": "/home/akshay-linson/.gradle/daemon/8.7/com.droidcast.receiver.app-debug-31:/drawable_ic_launcher.png.flat",
+        "source": "/home/akshay-linson/.gradle/daemon/8.7/com.droidcast.receiver.app-main-33:/drawable/ic_launcher.png"
+    },
+    {
+        "merged": "com.droidcast.receiver.app-debug-31:/layout_activity_main.xml.flat",
+        "source": "com.droidcast.receiver.app-main-33:/layout/activity_main.xml"
+    },
+    {
+        "merged": "/home/akshay-linson/.gradle/daemon/8.7/com.droidcast.receiver.app-debug-31:/layout_activity_main.xml.flat",
+        "source": "/home/akshay-linson/.gradle/daemon/8.7/com.droidcast.receiver.app-main-33:/layout/activity_main.xml"
+    }
+]

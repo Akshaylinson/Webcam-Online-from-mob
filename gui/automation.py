@@ -7,12 +7,15 @@ SCRCPY = str(Path(__file__).parent.parent / "scrcpy")
 SCREENSHOTS_DIR = Path.home() / "scrcpy-screenshots"
 
 
-def _adb(serial: str, args: list[str]) -> tuple[int, str, str]:
-    result = subprocess.run(
-        [ADB, "-s", serial] + args,
-        capture_output=True, text=True, timeout=10
-    )
-    return result.returncode, result.stdout.strip(), result.stderr.strip()
+def _adb(serial: str, args: list[str], timeout: int = 10) -> tuple[int, str, str]:
+    try:
+        result = subprocess.run(
+            [ADB, "-s", serial] + args,
+            capture_output=True, text=True, timeout=timeout
+        )
+        return result.returncode, result.stdout.strip(), result.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return -1, "", f"adb timed out after {timeout}s"
 
 
 def screenshot(serial: str) -> str:
@@ -45,7 +48,7 @@ def shell(serial: str, command: str) -> tuple[int, str]:
 
 def install_apk(serial: str, apk_path: str) -> tuple[int, str]:
     """Install an APK on the device."""
-    code, out, err = _adb(serial, ["install", "-r", apk_path])
+    code, out, err = _adb(serial, ["install", "-r", apk_path], timeout=60)
     return code, out or err
 
 

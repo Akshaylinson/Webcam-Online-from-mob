@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
+
+    <!-- Full-screen video surface -->
+    <SurfaceView
+        android:id="@+id/surfaceView"
+        android:layout_gravity="center"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Overlay UI — shown during setup and via Back during playback -->
+    <LinearLayout
+        android:id="@+id/overlayUi"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:orientation="vertical"
+        android:background="#CC1a1a2e"
+        android:padding="8dp"
+        android:visibility="visible">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etPort"
+                android:layout_width="80dp"
+                android:layout_height="wrap_content"
+                android:hint="9765"
+                android:text="9765"
+                android:inputType="number"
+                android:textColor="#ffffff"
+                android:textColorHint="#888888"
+                android:textSize="11sp"
+                android:padding="4dp" />
+
+            <EditText
+                android:id="@+id/etInputPort"
+                android:layout_width="80dp"
+                android:layout_height="wrap_content"
+                android:hint="9766"
+                android:text="9766"
+                android:inputType="number"
+                android:textColor="#ffffff"
+                android:textColorHint="#888888"
+                android:textSize="11sp"
+                android:padding="4dp"
+                android:layout_marginStart="4dp" />
+
+            <Button
+                android:id="@+id/btnConnect"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Connect"
+                android:backgroundTint="#00d2aa"
+                android:textColor="#000000"
+                android:textSize="11sp"
+                android:layout_marginStart="4dp" />
+
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Not connected"
+            android:textColor="#aaaaaa"
+            android:textSize="10sp"
+            android:paddingTop="2dp" />
+
+    </LinearLayout>
+
+</FrameLayout>

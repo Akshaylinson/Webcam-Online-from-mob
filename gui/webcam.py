@@ -77,25 +77,27 @@ V4L2_LABEL = "Mobile Camera"
 def ensure_v4l2loopback(reload: bool = False) -> tuple[bool, str]:
     """Load (or reload) v4l2loopback with exclusive_caps=1 so Chrome/Meet sees it."""
     try:
-        result = subprocess.run(["lsmod"], capture_output=True, text=True)
+        result = subprocess.run(["lsmod"], capture_output=True, text=True, timeout=5)
         loaded = "v4l2loopback" in result.stdout
         if loaded and not reload:
-            # verify exclusive_caps is set; if not, force a reload
             caps = Path("/sys/module/v4l2loopback/parameters/exclusive_caps").read_text().strip()
             if caps.split(",")[0].upper() == "Y":
                 return True, f"v4l2loopback already loaded (/dev/video{V4L2_NR})"
-            reload = True  # caps wrong — must reload
+            reload = True
 
         if loaded and reload:
-            subprocess.run(["sudo", "modprobe", "-r", "v4l2loopback"], check=True)
+            subprocess.run(["sudo", "modprobe", "-r", "v4l2loopback"],
+                           check=True, timeout=15)
 
         subprocess.run(
             ["sudo", "modprobe", "v4l2loopback",
              f"video_nr={V4L2_NR}",
              f"card_label={V4L2_LABEL}",
              "exclusive_caps=1"],
-            check=True
+            check=True, timeout=15
         )
         return True, f"v4l2loopback loaded → /dev/video{V4L2_NR} (exclusive_caps=1)"
+    except subprocess.TimeoutExpired:
+        return False, "modprobe timed out — try running manually: sudo modprobe v4l2loopback"
     except subprocess.CalledProcessError as e:
         return False, f"Failed to load v4l2loopback: {e}"
