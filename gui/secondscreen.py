@@ -10,6 +10,7 @@ Architecture:
 
 import logging, subprocess, threading, socket, time, struct
 from pathlib import Path
+from gui.processes import stop_process
 
 ADB        = str(Path(__file__).parent.parent / "adb")
 APK_PATH   = str(Path(__file__).parent.parent / "android" / "app" / "build" /
@@ -30,7 +31,7 @@ def check_dependencies() -> dict[str, bool]:
     except (ImportError, ValueError):
         return {"GStreamer Python bindings": False}
     return {name: Gst.ElementFactory.find(name) is not None
-            for name in ("pipewiresrc", "videorate", "videoconvert", "x264enc", "appsink")}
+            for name in ("pipewiresrc", "queue", "videoconvert", "x264enc", "appsink")}
 
 
 def _adb(args: list[str], serial: str = "", timeout: int = 15) -> tuple[int, str]:
@@ -176,6 +177,7 @@ class H264Server:
         self._clients = {}
         self._lock = threading.Lock()
         self._running = False
+        self.error = None
         self._reader = None
         self._acceptor = None
 
@@ -192,8 +194,9 @@ class H264Server:
             self._pipeline = Gst.parse_launch(
                 f"pipewiresrc path={self.node_id} do-timestamp=true keepalive-time=100 "
                 f"! video/x-raw,width={self.width},height={self.height},framerate=0/1,"
-                f"max-framerate={self.fps}/1 ! videorate ! video/x-raw,framerate={self.fps}/1 "
-                f"! videoconvert ! video/x-raw,format=I420 ! x264enc bitrate={self.bitrate_kbps} "
+                f"max-framerate={self.fps}/1 "
+                "! queue leaky=downstream max-size-buffers=1 max-size-time=0 max-size-bytes=0 "
+                f"! videoconvert ! video/x-raw,format=I420 ! x264enc name=encoder bitrate={self.bitrate_kbps} "
                 f"speed-preset=ultrafast tune=zerolatency key-int-max={self.fps} "
                 "! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au "
                 "! appsink name=video sync=false max-buffers=2")
@@ -205,7 +208,7 @@ class H264Server:
                 raise RuntimeError(error.parse_error()[0].message if error else
                                    "Timed out waiting for the first virtual monitor frame")
             self._running = True
-            self._acceptor = threading.Thread(target=self._accept_loop, daemon=True)
+            self._acceptor = threading.Thread(target=self._accept_loop, args=(Gst,), daemon=True)
             self._reader = threading.Thread(target=self._read_gst, args=(sink, Gst), daemon=True)
             self._acceptor.start()
             self._reader.start()
@@ -214,7 +217,7 @@ class H264Server:
             self.stop()
             return False, f"Could not start screen capture: {e}"
 
-    def _accept_loop(self):
+    def _accept_loop(self, gst):
         while self._running:
             try:
                 conn, _ = self._server_sock.accept()
@@ -222,15 +225,23 @@ class H264Server:
                 continue
             except OSError:
                 break
-            conn.settimeout(2)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(1)
             with self._lock:
                 self._clients[conn] = False  # wait for a keyframe with SPS/PPS
+            request = gst.Structure.new_from_string(
+                "GstForceKeyUnit, running-time=(guint64)18446744073709551615, "
+                "all-headers=(boolean)true, count=(uint)0")
+            self._pipeline.get_by_name("encoder").get_static_pad("src").send_event(
+                gst.Event.new_custom(gst.EventType.CUSTOM_UPSTREAM, request))
 
     def _read_gst(self, sink, gst):
         while self._running:
             sample = sink.emit("try-pull-sample", gst.SECOND)
             if sample is None:
-                if sink.get_property("eos") or self._pipeline.get_bus().pop_filtered(gst.MessageType.ERROR):
+                msg = self._pipeline.get_bus().pop_filtered(gst.MessageType.ERROR)
+                if sink.get_property("eos") or msg:
+                    self.error = msg.parse_error()[0].message if msg else "Desktop capture ended"
                     break
                 continue
             buf = sample.get_buffer()
@@ -274,6 +285,7 @@ class H264Server:
         if self._pipeline:
             from gi.repository import Gst
             self._pipeline.set_state(Gst.State.NULL)
+            self._pipeline = None
 
 
 # ── Touch input receiver ──────────────────────────────────────────────────────
@@ -293,6 +305,8 @@ class InputReceiver:
             self._server_sock.listen(1)
             self._server_sock.settimeout(0.5)
         except OSError as e:
+            if self._server_sock:
+                self._server_sock.close()
             return False, f"Cannot bind input port: {e}"
         self._running = True
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
@@ -362,8 +376,7 @@ def launch_app_in_display(_unused: int, cmd: list[str]) -> subprocess.Popen:
 def stop_apps():
     global _app_procs
     for p in _app_procs:
-        if p.poll() is None:
-            p.terminate()
+        stop_process(p)
     _app_procs.clear()
 
 
@@ -379,11 +392,13 @@ def start_second_screen(
     serial: str,
     width: int = 1920,
     height: int = 1080,
-    fps: int = 30,
-    bitrate_kbps: int = 4000,
+    fps: int = 60,
+    bitrate_kbps: int = 8000,
 ) -> tuple[bool, str]:
     global _server, _input_rx, _virtual_screen, _active_serial
 
+    if min(width, height, fps, bitrate_kbps) <= 0 or bitrate_kbps > 2_048_000:
+        return False, "Enter a positive resolution, frame rate and valid x264 bitrate"
     stop_second_screen()
 
     if not is_app_installed(serial):
@@ -392,14 +407,9 @@ def start_second_screen(
     _virtual_screen = MutterVirtualScreen()
     ok, msg = _virtual_screen.start(width, height)
     if not ok:
+        _virtual_screen = None
         return False, msg
     node_id = _virtual_screen.node_id
-
-    ok, msg = setup_adb_tunnel(serial)
-    if not ok:
-        _virtual_screen.stop()
-        return False, msg
-    _active_serial = serial
 
     _server = H264Server(node_id, fps=fps, bitrate_kbps=bitrate_kbps,
                          out_w=width, out_h=height)
@@ -413,6 +423,12 @@ def start_second_screen(
     if not ok:
         stop_second_screen()
         return False, msg
+
+    ok, msg = setup_adb_tunnel(serial)
+    if not ok:
+        stop_second_screen()
+        return False, msg
+    _active_serial = serial
 
     ok, msg = launch_app(serial, width=width, height=height)
     if not ok:
@@ -441,6 +457,10 @@ def stop_second_screen():
         teardown_adb_tunnel(_active_serial)
         _active_serial = ""
     time.sleep(0.2)
+
+
+def capture_error() -> str | None:
+    return _server.error if _server else None
 
 
 def is_running() -> bool:

@@ -1,6 +1,6 @@
 ## Using the receiver
 
-In Droidcast on Linux, select the phone in **Second Screen** and choose **Start Second Screen**. The default is 1920 × 1080 in landscape. The receiver opens automatically. Its port fields and Disconnect button disappear when Android renders the first desktop frame.
+In Droidcast on Linux, select the phone in **Second Screen** and choose **Start Second Screen**. The default is 1920 × 1080 landscape at up to 60 FPS and 8000 kbps. To change it, stop the session, adjust the settings and start again. Try 1280 × 720 at 60 FPS and 4000 kbps when motion is uneven. The receiver opens automatically. Its port fields and Disconnect button disappear when Android renders the first desktop frame.
 
 Open **Settings → Displays** in GNOME to see which edge the phone shares with your main display. Move the desktop pointer or drag a window across that edge. Touch the video on the phone to click or drag. Android **Back** opens the connection controls.
 

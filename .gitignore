@@ -11,3 +11,9 @@ __pycache__/
 # Recordings and screenshots (user-generated)
 scrcpy-recordings/
 scrcpy-screenshots/
+
+# Local builds
+/dist/
+/android/.gradle/
+/android/build/
+/android/app/build/

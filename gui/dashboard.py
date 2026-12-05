@@ -1,5 +1,6 @@
 import subprocess
 from pathlib import Path
+from gui.processes import stop_process
 from gui.profiles import get_profile
 
 SCRCPY = str(Path(__file__).parent.parent / "scrcpy")
@@ -35,8 +36,7 @@ def launch(serial: str, extra_args: list[str] = None) -> subprocess.Popen:
 def stop(serial: str):
     """Terminate a running session."""
     proc = _sessions.get(serial)
-    if proc and proc.poll() is None:
-        proc.terminate()
+    stop_process(proc)
     _sessions.pop(serial, None)
 
 

@@ -1,9 +1,9 @@
 -- Merging decision tree log ---
 manifest
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-34:12
-INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-34:12
-INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-34:12
-INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-34:12
+ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-33:12
+INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-33:12
+INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-33:12
+INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:2:1-33:12
 MERGED from [androidx.databinding:viewbinding:8.4.0] /home/akshay-linson/.gradle/caches/transforms-4/8ff678b628bd763cd9e8c1ab172a288e/transformed/jetified-viewbinding-8.4.0/AndroidManifest.xml:2:1-7:12
 MERGED from [com.google.android.material:material:1.12.0] /home/akshay-linson/.gradle/caches/transforms-4/38157657bd84d07d4e6ab4259d2cf00b/transformed/material-1.12.0/AndroidManifest.xml:17:1-24:12
 MERGED from [androidx.appcompat:appcompat-resources:1.7.0] /home/akshay-linson/.gradle/caches/transforms-4/4c11975cf64ecb15988f89001fb9133a/transformed/jetified-appcompat-resources-1.7.0/AndroidManifest.xml:2:1-7:12
@@ -66,13 +66,9 @@ uses-permission#android.permission.FOREGROUND_SERVICE_DATA_SYNC
 ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:6:5-87
 	android:name
 		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:6:22-84
-uses-permission#android.permission.WAKE_LOCK
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:7:5-68
-	android:name
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:7:22-65
 application
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:9:5-33:19
-INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:9:5-33:19
+ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:8:5-32:19
+INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:8:5-32:19
 MERGED from [com.google.android.material:material:1.12.0] /home/akshay-linson/.gradle/caches/transforms-4/38157657bd84d07d4e6ab4259d2cf00b/transformed/material-1.12.0/AndroidManifest.xml:22:5-20
 MERGED from [com.google.android.material:material:1.12.0] /home/akshay-linson/.gradle/caches/transforms-4/38157657bd84d07d4e6ab4259d2cf00b/transformed/material-1.12.0/AndroidManifest.xml:22:5-20
 MERGED from [androidx.constraintlayout:constraintlayout:2.0.1] /home/akshay-linson/.gradle/caches/transforms-4/d18e33068ea6f3d7712e5bf9aae4ac06/transformed/constraintlayout-2.0.1/AndroidManifest.xml:9:5-20
@@ -93,46 +89,46 @@ MERGED from [androidx.startup:startup-runtime:1.1.1] /home/akshay-linson/.gradle
 		INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml
 	android:appComponentFactory
 		ADDED from [androidx.core:core:1.13.1] /home/akshay-linson/.gradle/caches/transforms-4/7e9ca8f09566db3bb55fec151985c041/transformed/core-1.13.1/AndroidManifest.xml:28:18-86
+	android:supportsRtl
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:10:9-35
 	android:label
 		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:12:9-41
 	android:icon
 		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:11:9-45
 	android:allowBackup
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:10:9-36
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:9:9-36
 	android:theme
 		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:13:9-55
 activity#com.droidcast.receiver.MainActivity
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:15:9-26:20
-	android:screenOrientation
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:18:13-56
+ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:15:9-25:20
 	android:turnScreenOn
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:21:13-40
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:20:13-40
 	android:showWhenLocked
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:20:13-42
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:19:13-42
 	android:exported
 		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:17:13-36
 	android:configChanges
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:19:13-74
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:18:13-74
 	android:name
 		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:16:13-41
 intent-filter#action:name:android.intent.action.MAIN+category:name:android.intent.category.LAUNCHER
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:22:13-25:29
+ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:21:13-24:29
 action#android.intent.action.MAIN
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:23:17-69
+ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:22:17-69
 	android:name
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:23:25-66
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:22:25-66
 category#android.intent.category.LAUNCHER
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:24:17-77
+ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:23:17-77
 	android:name
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:24:27-74
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:23:27-74
 service#com.droidcast.receiver.StreamService
-ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:28:9-31:40
+ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:27:9-30:40
 	android:exported
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:31:13-37
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:30:13-37
 	android:foregroundServiceType
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:30:13-53
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:29:13-53
 	android:name
-		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:29:13-42
+		ADDED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml:28:13-42
 uses-sdk
 INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml reason: use-sdk injection requested
 INJECTED from /home/akshay-linson/Projects/scrcpy-linux-x86_64-v5.0.1/android/app/src/main/AndroidManifest.xml

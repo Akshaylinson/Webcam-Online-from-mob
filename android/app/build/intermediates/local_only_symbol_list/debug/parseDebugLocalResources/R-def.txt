@@ -9,4 +9,9 @@ id surfaceView
 id tvStatus
 layout activity_main
 string app_name
+string connect
+string disconnect
+string input_port
+string not_connected
+string video_port
 style Theme.DroidcastReceiver

@@ -21,28 +21,27 @@ def _adb(serial: str, args: list[str], timeout: int = 10) -> tuple[int, str, str
 def screenshot(serial: str) -> str:
     """Take a screenshot and save locally. Returns saved file path."""
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    result = subprocess.run([ADB, "-s", serial, "exec-out", "screencap", "-p"],
+                            capture_output=True, timeout=15)
+    if result.returncode or not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError(result.stderr.decode(errors="replace").strip() or "Screenshot failed")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     local_path = SCREENSHOTS_DIR / f"{serial}_{timestamp}.png"
-    device_path = f"/sdcard/scrcpy_shot_{timestamp}.png"
-    _adb(serial, ["shell", "screencap", "-p", device_path])
-    _adb(serial, ["pull", device_path, str(local_path)])
-    _adb(serial, ["shell", "rm", device_path])
+    local_path.write_bytes(result.stdout)
     return str(local_path)
 
 
-def screen_record(serial: str, duration_sec: int = 30) -> subprocess.Popen:
-    """
-    Record screen via scrcpy (no display). Returns Popen handle.
-    Stop by calling proc.terminate().
-    """
+def screen_record(serial: str, duration_sec: int = 30) -> tuple[subprocess.Popen, str]:
+    """Record for the requested duration and return the process and output path."""
     from gui.recording import start_recording
-    proc, path = start_recording(serial, extra_args=["--no-display"])
-    return proc, path
+    if duration_sec <= 0:
+        raise ValueError("Recording duration must be positive")
+    return start_recording(serial, extra_args=["--no-playback", f"--time-limit={duration_sec}"])
 
 
 def shell(serial: str, command: str) -> tuple[int, str]:
     """Run an adb shell command. Returns (returncode, output)."""
-    code, out, err = _adb(serial, ["shell"] + command.split())
+    code, out, err = _adb(serial, ["shell", command])
     return code, out or err
 
 
@@ -54,8 +53,11 @@ def install_apk(serial: str, apk_path: str) -> tuple[int, str]:
 
 def launch_app(serial: str, package: str, activity: str = None) -> tuple[int, str]:
     """Launch an app by package name."""
-    target = f"{package}/{activity}" if activity else package
-    return shell(serial, f"am start -n {target}")
+    args = ["am", "start", "-n", f"{package}/{activity}"] if activity else [
+        "am", "start", "-a", "android.intent.action.MAIN", "-c",
+        "android.intent.category.LAUNCHER", "-p", package]
+    code, out, err = _adb(serial, ["shell", *args])
+    return code, out or err
 
 
 def list_packages(serial: str) -> list[str]:

@@ -1,3 +1,8 @@
 <resources>
     <string name="app_name">Droidcast</string>
+    <string name="video_port" translatable="false">9765</string>
+    <string name="input_port" translatable="false">9766</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="not_connected">Not connected</string>
 </resources>

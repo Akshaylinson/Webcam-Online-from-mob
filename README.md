@@ -13,7 +13,7 @@ A full desktop product built on top of [scrcpy v5.0.1](https://github.com/Genymo
 | Session Recording | `gui/recording.py` | Record with timestamps via `--record`, browse saved recordings |
 | Phone as Webcam | `gui/webcam.py` | Stream phone camera to `/dev/videoX` via v4l2loopback |
 | App Testing Automation | `gui/automation.py` | Screenshot, ADB shell, APK install, package listing API |
-| Second Screen | `gui/secondscreen.py` | Use phone as a second/third/fourth monitor — drag windows, mouse crossover |
+| Second Screen | `gui/secondscreen.py` | Extend the GNOME desktop onto an Android phone with pointer and touch input |
 
 ## Project Structure
 
@@ -29,7 +29,7 @@ scrcpy-linux-x86_64-v5.0.1/
 │   ├── recording.py         # Session recording with timestamps
 │   ├── webcam.py            # Phone as webcam (v4l2)
 │   ├── automation.py        # Testing hooks (screenshot, shell, APK)
-│   └── secondscreen.py      # Phone as second monitor (xrandr + ffmpeg MJPEG)
+│   └── secondscreen.py      # Phone as second monitor (GNOME Mutter, PipeWire and H.264)
 ├── scrcpy                   # ← download from official releases
 ├── adb                      # ← download from official releases
 └── scrcpy-server            # ← download from official releases
@@ -51,14 +51,13 @@ For the webcam feature, also install the v4l2loopback kernel module:
 sudo apt install v4l2loopback-dkms
 ```
 
-For the second screen feature:
+For Second Screen on GNOME Wayland, install the capture dependencies. On Ubuntu:
 
 ```bash
-sudo apt install xvfb xdotool ffmpeg
+sudo apt install python3-dbus python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-ugly
 ```
 
-> **Wayland users (GNOME):** The second screen tab streams your desktop to the phone browser.
-> For full mouse crossover + drag windows, install [Orbiscreen](https://github.com/shadow-x78/orbiscreen) which uses the native Wayland virtual monitor API.
+Build the receiver with JDK 17 and Android SDK 34 using `cd android && ./gradlew assembleDebug`. Open the **Second Screen** tab, select your phone, choose **Install App on Phone**, then **Start Second Screen**. The receiver fills the phone with the GNOME virtual monitor once its first frame appears.
 
 ## Installation
 
@@ -81,7 +80,7 @@ python3 main.py
 - **Webcam** — stream phone camera into OBS, Zoom, or any v4l2-compatible app
 - **Recordings** — browse all saved session recordings
 - **Automation** — take screenshots, run ADB shell commands, install APKs, list packages
-- **Second Screen** — use your phone as a second/third/fourth monitor; drag windows onto it, mouse crosses over (X11 full support; Wayland streams to phone browser)
+- **Second Screen** — extend the GNOME desktop onto the phone. Stop the session to adjust FPS, resolution or bitrate, then start it again.
 
 ### CLI (still works)
 
@@ -96,6 +95,17 @@ python3 main.py
 # Use phone as webcam
 ./scrcpy --video-source=camera --v4l2-sink=/dev/video0
 ```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+cd android
+./gradlew assemble lint
+./gradlew connectedDebugAndroidTest
+```
+
+The Android test uses a connected phone or emulator and serves a single H.264 frame over loopback. It checks that the receiver presents the frame while the sender is idle and forwards a drag in order.
 
 ## Roadmap
 

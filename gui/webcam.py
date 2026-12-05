@@ -26,7 +26,7 @@ def list_camera_sizes(serial: str, camera_id: str) -> str:
     try:
         result = subprocess.run(
             [SCRCPY, "--serial", serial,
-             "--list-camera-sizes", f"--camera-id={camera_id}"],
+             "--video-source=camera", "--list-camera-sizes", f"--camera-id={camera_id}"],
             capture_output=True, text=True, timeout=8
         )
         return (result.stdout + result.stderr).strip()

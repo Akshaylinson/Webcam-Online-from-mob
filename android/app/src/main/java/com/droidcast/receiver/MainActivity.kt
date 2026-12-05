@@ -135,7 +135,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val playing = state == StreamService.State.CONNECTED
         binding.overlayUi.visibility = if (playing) View.GONE else View.VISIBLE
         showControls.isEnabled = playing
-        binding.btnConnect.text = if (playing || state == StreamService.State.CONNECTING) "Disconnect" else "Connect"
+        binding.btnConnect.setText(if (playing || state == StreamService.State.CONNECTING) R.string.disconnect else R.string.connect)
         if (playing) goFullscreen()
     }
 

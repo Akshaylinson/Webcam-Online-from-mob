@@ -6,7 +6,10 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
@@ -17,7 +20,10 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.Executors
+import java.io.IOException
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class StreamService : Service() {
@@ -32,14 +38,36 @@ class StreamService : Service() {
 
     // Each worker owns its sockets and decoder. Late callbacks from a previous
     // surface or connection must never change the state of the current one.
+    private data class Touch(val action: Int, val line: String)
+
     private class Session {
         val video = Socket()
         val input = Socket()
-        val writer = Executors.newSingleThreadExecutor()
+        val touches = LinkedBlockingDeque<Touch>(128)
+        @Volatile var writer: Thread? = null
+
+        fun startWriter() {
+            writer = thread(name = "droidcast-input") {
+                try {
+                    val out = input.getOutputStream()
+                    while (!input.isClosed) {
+                        val event = touches.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        if (event != null) out.write(event.line.toByteArray())
+                    }
+                } catch (_: InterruptedException) {
+                    // Session closed while waiting for a touch.
+                } catch (e: IOException) {
+                    if (!input.isClosed) Log.w("Droidcast", "Touch connection ended", e)
+                } finally {
+                    input.close()
+                }
+            }
+        }
+
         fun close() {
             video.close()
             input.close()
-            writer.shutdownNow()
+            writer?.interrupt()
         }
     }
 
@@ -64,14 +92,12 @@ class StreamService : Service() {
                 try {
                     session.input.connect(InetSocketAddress("127.0.0.1", inputPort), 1500)
                     session.input.tcpNoDelay = true
+                    session.startWriter()
                 } catch (e: Exception) {
                     Log.w("Droidcast", "Touch connection unavailable", e)
                 }
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_FRAME)
-                val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val decoder = configureDecoder(surface, width, height)
                 codec = decoder
-                decoder.configure(format, surface, null, 0)
                 var presented = false
                 decoder.setOnFrameRenderedListener({ _, _, _ ->
                     if (!presented && current === session) {
@@ -80,14 +106,13 @@ class StreamService : Service() {
                         statusCallback?.invoke(State.CONNECTED, "Connected")
                     }
                 }, main)
-                decoder.start()
                 decode(session, decoder)
             } catch (e: Exception) {
                 main.post {
                     if (current === session) {
                         val ended = e is EOFException
                         finishSession(session)
-                        val msg = if (ended) "Desktop stream ended" else "Stream failed: ${e.message}"
+                        val msg = if (ended) "Desktop stream ended" else "Stream failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
                         Log.i("Droidcast", msg)
                         statusCallback?.invoke(if (ended) State.DISCONNECTED else State.ERROR, msg)
                     }
@@ -98,46 +123,92 @@ class StreamService : Service() {
         }
     }
 
-    private fun decode(session: Session, codec: MediaCodec) {
-        val input = DataInputStream(session.video.getInputStream().buffered())
-        val info = MediaCodec.BufferInfo()
-        fun renderAvailable() {
-            while (true) {
-                val index = codec.dequeueOutputBuffer(info, 0)
-                if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return
-                if (index >= 0) codec.releaseOutputBuffer(index, info.size > 0)
+    private fun configureDecoder(surface: Surface, width: Int, height: Int): MediaCodec {
+        val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
+            !it.isEncoder && mime in it.supportedTypes
+        }
+        for (info in candidates) {
+            val caps = info.getCapabilitiesForType(mime)
+            if (!caps.videoCapabilities.isSizeSupported(width, height)) continue
+            val format = MediaFormat.createVideoFormat(mime, width, height)
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_FRAME)
+            val lowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+            // Some vendor decoders advertise combinations they refuse at configure time.
+            for (attempt in 0..(if (lowLatency) 1 else 0)) {
+                var codec: MediaCodec? = null
+                try {
+                    if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        format.setInteger(MediaFormat.KEY_LOW_LATENCY, if (attempt == 0) 1 else 0)
+                    }
+                    codec = MediaCodec.createByCodecName(info.name)
+                    codec.configure(format, surface, null, 0)
+                    codec.start()
+                    return codec
+                } catch (e: Exception) {
+                    codec?.release()
+                    Log.w("Droidcast", "Could not start ${info.name} at ${width}x${height}", e)
+                }
             }
         }
+        error("No decoder could play ${width}×${height}. Choose a smaller desktop resolution.")
+    }
 
-        session.video.soTimeout = 10000
-        while (!session.video.isClosed) {
-            val size = input.readInt()
-            require(size in 1..MAX_FRAME) { "Invalid H.264 frame size $size" }
-            var index: Int
-            do {
-                if (session.video.isClosed) return
-                renderAvailable()
-                index = codec.dequeueInputBuffer(10000)
-            } while (index < 0)
-            val buffer = checkNotNull(codec.getInputBuffer(index))
-            require(size <= buffer.remaining()) { "Frame exceeds decoder input buffer" }
-            val frame = ByteArray(size)
-            input.readFully(frame)
-            buffer.put(frame)
-            codec.queueInputBuffer(index, 0, size, System.nanoTime() / 1000, 0)
-            renderAvailable()
+    private fun decode(session: Session, codec: MediaCodec) {
+        val input = DataInputStream(session.video.getInputStream().buffered())
+        val rendering = AtomicBoolean(true)
+        val renderError = AtomicReference<Exception>()
+        // A finished picture must reach the display even when the desktop stops
+        // changing and the network reader is waiting for the next access unit.
+        val output = thread(name = "droidcast-render") {
+            val info = MediaCodec.BufferInfo()
+            try {
+                while (rendering.get()) {
+                    val index = codec.dequeueOutputBuffer(info, 50_000)
+                    if (index >= 0) codec.releaseOutputBuffer(index, info.size > 0)
+                }
+            } catch (e: Exception) {
+                renderError.set(e)
+                session.video.close()
+            }
+        }
+        try {
+            session.video.soTimeout = 10000
+            var frame = ByteArray(64 * 1024)
+            while (!session.video.isClosed) {
+                val size = input.readInt()
+                require(size in 1..MAX_FRAME) { "Invalid H.264 frame size $size" }
+                if (size > frame.size) frame = ByteArray(size)
+                input.readFully(frame, 0, size)
+                var index: Int
+                do {
+                    if (session.video.isClosed) return
+                    index = codec.dequeueInputBuffer(50_000)
+                } while (index < 0)
+                val buffer = checkNotNull(codec.getInputBuffer(index))
+                require(size <= buffer.remaining()) { "Frame exceeds decoder input buffer" }
+                buffer.put(frame, 0, size)
+                codec.queueInputBuffer(index, 0, size, System.nanoTime() / 1000, 0)
+            }
+        } finally {
+            rendering.set(false)
+            output.join()
+            renderError.get()?.let { throw it }
         }
     }
 
     fun sendTouchEvent(action: Int, x: Float, y: Float, width: Int, height: Int) {
         val session = current ?: return
-        if (!session.input.isConnected) return
-        session.writer.execute {
-            try {
-                session.input.getOutputStream().write("$action,$x,$y,$width,$height\n".toByteArray())
-            } catch (_: java.io.IOException) {
-                session.input.close()
-            }
+        if (!session.input.isConnected || session.input.isClosed) return
+        val queue = session.touches
+        if (action == 2) {
+            val last = queue.peekLast()
+            if (last?.action == 2) queue.removeLastOccurrence(last)
+        }
+        if (!queue.offerLast(Touch(action, "$action,$x,$y,$width,$height\n")) && action != 2) {
+            // Closing the input connection releases any held button on the host.
+            session.input.close()
         }
     }
 

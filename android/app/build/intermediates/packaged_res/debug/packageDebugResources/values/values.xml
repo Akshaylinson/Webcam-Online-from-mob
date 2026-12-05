@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Droidcast</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="input_port" translatable="false">9766</string>
+    <string name="not_connected">Not connected</string>
+    <string name="video_port" translatable="false">9765</string>
     <style name="Theme.DroidcastReceiver" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#0d0d0d</item>
+        <item name="android:windowBackground">#000000</item>
         <item name="android:statusBarColor">#1a1a2e</item>
         <item name="android:navigationBarColor">#1a1a2e</item>
         <item name="colorPrimary">#00d2aa</item>

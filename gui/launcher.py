@@ -1,6 +1,6 @@
 import sys
+import subprocess
 import os
-import threading
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QListWidget, QListWidgetItem, QTabWidget,
@@ -8,13 +8,14 @@ from PyQt6.QtWidgets import (
     QTextEdit, QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QFileDialog
 )
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QThread, QProcess, pyqtSignal
 from PyQt6.QtGui import QFont, QColor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gui.discovery import list_devices, connect_wifi, disconnect
 from gui.profiles import get_profile, save_profile, all_profiles, delete_profile
+from gui.processes import stop_process
 from gui import dashboard, recording, webcam, automation, secondscreen
 
 
@@ -37,6 +38,8 @@ class DeviceCombo(QComboBox):
         self.setPlaceholderText("No devices found")
 
     def populate(self, devices: list[dict]):
+        if devices == self._devices:
+            return
         current = self.currentData()
         self._devices = devices
         self.clear()
@@ -48,6 +51,9 @@ class DeviceCombo(QComboBox):
             if self.itemData(i) == current:
                 self.setCurrentIndex(i)
                 break
+        else:
+            if self.count():
+                self.setCurrentIndex(0)
 
     def selected_serial(self) -> str:
         return self.currentData() or ""
@@ -67,8 +73,10 @@ class DevicesTab(QWidget):
         wifi_layout = QHBoxLayout(wifi_box)
         self.ip_input = QLineEdit()
         self.ip_input.setPlaceholderText("192.168.1.x")
-        self.port_input = QLineEdit("5555")
-        self.port_input.setFixedWidth(60)
+        self.port_input = QSpinBox()
+        self.port_input.setRange(1, 65535)
+        self.port_input.setValue(5555)
+        self.port_input.setMinimumWidth(78)
         btn_wifi = QPushButton("Connect")
         btn_wifi.clicked.connect(self._connect_wifi)
         btn_scan = QPushButton("🔍 Scan Network")
@@ -108,7 +116,8 @@ class DevicesTab(QWidget):
 
         # active recording handles: {serial: (Popen, path)}
         self._recordings: dict[str, tuple] = {}
-        self._mirroring: set[str] = set()
+        self.device_list.currentItemChanged.connect(self._update_buttons)
+        self._worker = None
 
         self._timer = QTimer()
         self._timer.timeout.connect(self.refresh)
@@ -116,11 +125,14 @@ class DevicesTab(QWidget):
         self.refresh()
 
     def refresh(self):
+        if self._worker and self._worker.isRunning():
+            return
         self._worker = DiscoveryWorker()
         self._worker.devices_found.connect(self._populate)
         self._worker.start()
 
     def _populate(self, devices: list):
+        current = self._selected_serial()
         self.device_list.clear()
         for d in devices:
             label = f"{d['model']}  [{d['serial']}]  {d['state']}"
@@ -129,6 +141,9 @@ class DevicesTab(QWidget):
             if d["state"] == "device":
                 item.setForeground(QColor("#2ecc71"))
             self.device_list.addItem(item)
+            if d["serial"] == current:
+                self.device_list.setCurrentItem(item)
+        self._update_buttons()
         self.status_label.setText(f"{len(devices)} device(s) found")
         self.devices_updated.emit(devices)
 
@@ -136,9 +151,17 @@ class DevicesTab(QWidget):
         item = self.device_list.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
+    def _update_buttons(self):
+        serial = self._selected_serial()
+        active = serial in dashboard.active_sessions()
+        self.btn_mirror.setText("⏹ Stop Mirror" if active else "▶ Launch Mirror")
+        item = self._recordings.get(serial)
+        recording_now = item is not None and item[0].poll() is None
+        self.btn_record.setText("⏹ Stop Recording" if recording_now else "⏺ Record Session")
+
     def _connect_wifi(self):
         ip = self.ip_input.text().strip()
-        port = int(self.port_input.text().strip() or "5555")
+        port = self.port_input.value()
         if not ip:
             return
         ok, msg = connect_wifi(ip, port)
@@ -152,7 +175,7 @@ class DevicesTab(QWidget):
             return
         self.status_label.setText("Scanning network… (this may take a few seconds)")
         from gui.discovery import scan_wifi_range
-        port = int(self.port_input.text().strip() or "5555")
+        port = self.port_input.value()
         found = scan_wifi_range(ip, port)
         if found:
             self.status_label.setText(f"Found: {', '.join(found)}")
@@ -165,14 +188,12 @@ class DevicesTab(QWidget):
         if not serial:
             self.status_label.setText("Select a device first")
             return
-        if serial in self._mirroring:
+        if serial in dashboard.active_sessions():
             dashboard.stop(serial)
-            self._mirroring.discard(serial)
             self.btn_mirror.setText("▶ Launch Mirror")
             self.status_label.setText(f"Mirror stopped for {serial}")
         else:
             dashboard.launch(serial)
-            self._mirroring.add(serial)
             self.btn_mirror.setText("⏹ Stop Mirror")
             self.status_label.setText(f"Mirror launched for {serial}")
 
@@ -181,10 +202,9 @@ class DevicesTab(QWidget):
         if not serial:
             self.status_label.setText("Select a device first")
             return
-        if serial in self._recordings:
+        if serial in self._recordings and self._recordings[serial][0].poll() is None:
             proc, path = self._recordings.pop(serial)
-            if proc.poll() is None:
-                proc.terminate()
+            stop_process(proc)
             self.btn_record.setText("⏺ Record Session")
             self.status_label.setText(f"Recording saved: {path}")
         else:
@@ -442,7 +462,7 @@ class WebcamTab(QWidget):
 
     def _toggle_webcam(self):
         if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
+            stop_process(self._proc)
             self._proc = None
             self.btn_webcam.setText("▶ Start Webcam")
             self.status.setText("Webcam stopped")
@@ -476,7 +496,8 @@ class WebcamTab(QWidget):
 
     def _stop(self):
         if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
+            stop_process(self._proc)
+            self._proc = None
             self.status.setText("Webcam stopped")
         else:
             self.status.setText("No active webcam stream")
@@ -639,7 +660,11 @@ class AutomationTab(QWidget):
             self._log("⚠ Select a device first")
             return
         self._log(f"Taking screenshot on {s}…")
-        path = automation.screenshot(s)
+        try:
+            path = automation.screenshot(s)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self._log(f"Screenshot failed: {error}")
+            return
         self._log(f"✅ Screenshot saved: {path}")
 
     def _shell(self):
@@ -753,18 +778,19 @@ class SecondScreenTab(QWidget):
         self.res_combo.addItems([
             "1080x1920  (portrait phone)",
             "1920x1080  (landscape / tablet)",
+            "1280x720   (landscape, lower load)",
             "720x1280   (small phone)",
             "1200x2000  (large tablet portrait)",
         ])
-        self._resolutions = [(1080,1920),(1920,1080),(720,1280),(1200,2000)]
+        self._resolutions = [(1080,1920),(1920,1080),(1280,720),(720,1280),(1200,2000)]
 
         self.res_combo.setCurrentIndex(1)
 
         self.fps_combo = QComboBox()
-        self.fps_combo.addItems(["30", "60", "24", "15"])
+        self.fps_combo.addItems(["60", "30", "24", "15"])
 
         self.bitrate_combo = QComboBox()
-        self.bitrate_combo.addItems(["4000", "8000", "2000", "1000"])
+        self.bitrate_combo.addItems(["8000", "4000", "2000", "1000"])
         self.bitrate_combo.setEditable(True)
 
         form.addRow("Device:",    self.device_combo)
@@ -797,7 +823,7 @@ class SecondScreenTab(QWidget):
 
         quick_row1 = QHBoxLayout()
         for label, cmd in [
-            ("🌐 Chrome",   ["google-chrome", "--no-sandbox", "--disable-gpu"]),
+            ("🌐 Chrome",   ["google-chrome"]),
             ("🦊 Firefox",  ["firefox"]),
             ("📁 Files",    ["nautilus", "--no-desktop"]),
             ("💻 Terminal", ["xterm"]),
@@ -828,9 +854,9 @@ class SecondScreenTab(QWidget):
         build_label.setFont(QFont("Monospace", 9))
         build_label.setStyleSheet("color:#aaddaa;")
         build_layout.addWidget(build_label)
-        btn_build = QPushButton("🔨 Build APK Now")
-        btn_build.clicked.connect(self._build_apk)
-        build_layout.addWidget(btn_build)
+        self.btn_build = QPushButton("🔨 Build APK Now")
+        self.btn_build.clicked.connect(self._build_apk)
+        build_layout.addWidget(self.btn_build)
         layout.addWidget(build_box)
 
         # Log
@@ -847,11 +873,30 @@ class SecondScreenTab(QWidget):
         log_layout.addWidget(btn_clear)
         layout.addWidget(log_box)
 
+        self._build_process = QProcess(self)
+        self._build_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._build_process.readyReadStandardOutput.connect(self._read_build_output)
+        self._build_process.finished.connect(self._build_finished)
+        self._build_process.errorOccurred.connect(self._build_error)
+        self._health = QTimer(self)
+        self._health.setInterval(1000)
+        self._health.timeout.connect(self._check_capture)
         self._worker = None
         self._running = False
+        self._stream_serial = None
+        self._missing_refreshes = 0
 
     def on_devices_updated(self, devices: list):
         self.device_combo.populate(devices)
+        if not self._running:
+            return
+        if any(d["serial"] == self._stream_serial and d["state"] == "device" for d in devices):
+            self._missing_refreshes = 0
+        else:
+            self._missing_refreshes += 1
+            if self._missing_refreshes >= 2:
+                self._log("Phone disconnected from ADB")
+                self._stop()
 
     def _log(self, msg: str):
         self.log_output.append(msg)
@@ -871,9 +916,18 @@ class SecondScreenTab(QWidget):
             return
         w, h = self._resolutions[self.res_combo.currentIndex()]
         fps = int(self.fps_combo.currentText())
-        bitrate = int(self.bitrate_combo.currentText())
+        try:
+            bitrate = int(self.bitrate_combo.currentText())
+            if not 1 <= bitrate <= 2_048_000:
+                raise ValueError
+        except ValueError:
+            self._log("Enter a bitrate from 1 to 2048000 kbps")
+            return
         self._log(f"--- Starting {w}x{h} @ {fps}fps {bitrate}kbps on {serial} ---")
         self.btn_toggle.setEnabled(False)
+        self._enable_settings(False)
+        self._stream_serial = serial
+        self._missing_refreshes = 0
         self._worker = SecondScreenWorker(serial, w, h, fps, bitrate)
         self._worker.log_line.connect(self._log)
         self._worker.finished.connect(self._on_started)
@@ -881,6 +935,7 @@ class SecondScreenTab(QWidget):
 
     def _on_started(self, ok: bool, msg: str):
         self.btn_toggle.setEnabled(True)
+        self._enable_settings(not ok or msg == "NEEDS_INSTALL")
         if not ok:
             self._log(f"❌ Failed: {msg}")
             return
@@ -890,11 +945,23 @@ class SecondScreenTab(QWidget):
             secondscreen.stop_second_screen()
             return
         self._running = True
+        self._health.start()
         self.btn_toggle.setText("⏹ Stop Second Screen")
         self._log(f"✅ {msg}")
         self._log("Receiver opened. Connection controls hide when the first frame appears.")
 
+    def _enable_settings(self, enabled):
+        for widget in (self.res_combo, self.fps_combo, self.bitrate_combo, self.device_combo):
+            widget.setEnabled(enabled)
+
+    def _check_capture(self):
+        if self._running and not secondscreen.is_running():
+            self._log(secondscreen.capture_error() or "Desktop capture ended")
+            self._stop()
+
     def _stop(self):
+        self._health.stop()
+        self._enable_settings(True)
         self._log("--- Stopping ---")
         secondscreen.stop_second_screen()
         self._running = False
@@ -914,32 +981,37 @@ class SecondScreenTab(QWidget):
         android_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "android")
         self._log(f"Building APK in {android_dir}…")
-        self._log("This downloads Gradle on first run — may take 2-3 minutes.")
-        def _build():
-            try:
-                proc = subprocess.Popen(
-                    ["./gradlew", "assembleDebug"],
-                    cwd=android_dir,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True
-                )
-                for line in proc.stdout:
-                    self.log_output.append(line.rstrip())
-                proc.wait()
-                if proc.returncode == 0:
-                    self.log_output.append("✅ APK built successfully — click 'Install App on Phone'")
-                else:
-                    self.log_output.append(f"❌ Build failed (exit {proc.returncode})")
-            except Exception as e:
-                self.log_output.append(f"❌ {e}")
-        threading.Thread(target=_build, daemon=True).start()
+        self.btn_build.setEnabled(False)
+        self._build_process.setWorkingDirectory(android_dir)
+        self._build_process.start(os.path.join(android_dir, "gradlew"), ["assembleDebug"])
+
+    def _read_build_output(self):
+        data = bytes(self._build_process.readAllStandardOutput())
+        if data:
+            self._log(data.decode(errors="replace").rstrip())
+
+    def _build_finished(self, code, status):
+        self.btn_build.setEnabled(True)
+        if code == 0 and status == QProcess.ExitStatus.NormalExit:
+            self._log("APK built. Click Install App on Phone to update the receiver.")
+        else:
+            self._log(f"Build failed (exit {code})")
+
+    def _build_error(self, error):
+        self._log(self._build_process.errorString())
+        if error == QProcess.ProcessError.FailedToStart:
+            self.btn_build.setEnabled(True)
 
     def _quick_launch(self, cmd: list):
         dn = secondscreen.get_display_num()
         if dn is None:
             self._log("⚠ Start second screen first, then launch apps")
             return
-        secondscreen.launch_app_in_display(dn, cmd)
+        try:
+            secondscreen.launch_app_in_display(dn, cmd)
+        except OSError as error:
+            self._log(str(error))
+            return
         self._log(f"Launched: {' '.join(cmd)}")
 
     def _launch_custom(self):
@@ -984,6 +1056,24 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.automation_tab,   "🤖 Automation")
         tabs.addTab(self.secondscreen_tab, "🖥 Second Screen")
         self.setCentralWidget(tabs)
+
+    def closeEvent(self, event):
+        self.devices_tab._timer.stop()
+        tab = self.secondscreen_tab
+        workers = (self.devices_tab._worker, tab._worker)
+        if (any(worker and worker.isRunning() for worker in workers) or
+                tab._build_process.state() != QProcess.ProcessState.NotRunning):
+            event.ignore()
+            self.setEnabled(False)
+            QTimer.singleShot(150, self.close)
+            return
+        tab._health.stop()
+        secondscreen.stop_second_screen()
+        dashboard.stop_all()
+        stop_process(self.webcam_tab._proc)
+        for proc, _ in self.devices_tab._recordings.values():
+            stop_process(proc)
+        super().closeEvent(event)
 
 
 def main():

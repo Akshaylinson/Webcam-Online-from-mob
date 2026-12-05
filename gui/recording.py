@@ -12,9 +12,9 @@ def recordings_dir() -> Path:
     return RECORDINGS_DIR
 
 
-def start_recording(serial: str, extra_args: list[str] = None) -> subprocess.Popen:
+def start_recording(serial: str, extra_args: list[str] = None) -> tuple[subprocess.Popen, str]:
     """Start a scrcpy session with recording. Returns the Popen handle."""
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     filename = recordings_dir() / f"{serial}_{timestamp}.mp4"
     cmd = [SCRCPY, "--serial", serial, "--record", str(filename)]
     if extra_args:
