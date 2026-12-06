@@ -21,6 +21,14 @@ class TouchForwarder(surface: SurfaceView, send: (Int, Float, Float, Int, Int) -
                     else -> null
                 }
                 if (code != null) {
+                    // For MOVE, send all historical positions Android batched since
+                    // the last event — this gives smooth sub-frame drag tracking.
+                    if (code == 2) {
+                        for (h in 0 until event.historySize) {
+                            send(2, event.getHistoricalX(index, h),
+                                    event.getHistoricalY(index, h), view.width, view.height)
+                        }
+                    }
                     send(code, event.getX(index), event.getY(index), view.width, view.height)
                     if (code == 0) pointer = -1
                 }

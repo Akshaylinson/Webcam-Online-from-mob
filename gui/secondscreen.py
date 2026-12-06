@@ -8,7 +8,7 @@ Architecture:
   Touch on phone        → TCP :9766 → Mutter RemoteDesktop pointer injection
 """
 
-import logging, subprocess, threading, socket, time, struct
+import logging, subprocess, threading, socket, time, struct, queue
 from pathlib import Path
 from gui.processes import stop_process
 
@@ -98,6 +98,9 @@ class MutterVirtualScreen:
         self._loop_thread = None
         self.node_id = None
         self._stream_path = None
+        self._input_queue: queue.Queue = queue.Queue(maxsize=4)
+        self._dispatch_thread: threading.Thread | None = None
+        self._dispatch_running = False
 
     def start(self, width: int, height: int) -> tuple[bool, str]:
         self.width, self.height = width, height
@@ -136,24 +139,74 @@ class MutterVirtualScreen:
             self._remote.Start()
             if not ready.wait(5):
                 raise RuntimeError("Timed out waiting for Mutter's PipeWire node")
+            self._dispatch_running = True
+            self._dispatch_thread = threading.Thread(
+                target=self._dispatch_loop, daemon=True, name="droidcast-input-dispatch")
+            self._dispatch_thread.start()
             return True, f"Virtual monitor ready — PipeWire node {self.node_id}"
         except Exception as e:
             self.stop()
             return False, f"Could not create the virtual monitor: {e}"
+
+    def _dispatch_loop(self):
+        """Handles only press/release events on the GLib thread.
+        MOVE is called directly from the receive thread — no timer needed."""
+        from gi.repository import GLib
+
+        def _tick():
+            if not self._dispatch_running:
+                return False
+            remote = self._remote
+            stream = self._stream_path
+            if remote is None or stream is None:
+                return True
+            while True:
+                try:
+                    action = self._input_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if action is None:
+                    return False
+                try:
+                    remote.NotifyPointerButton(0x110, action == 1)
+                except Exception:
+                    pass
+            return True
+
+        GLib.timeout_add(8, _tick)
 
     def move_and_click(self, action: int, x: float, y: float, phone_w: int, phone_h: int):
         if action not in (0, 1, 2) or min(phone_w, phone_h) <= 0:
             return
         ax = max(0, min(self.width - 1, x * self.width / phone_w))
         ay = max(0, min(self.height - 1, y * self.height / phone_h))
-        self._remote.NotifyPointerMotionAbsolute(self._stream_path, ax, ay)
-        if action != 2:
-            self._remote.NotifyPointerButton(0x110, action == 1)  # Linux BTN_LEFT
+        if action == 2:
+            # Call directly on this thread — D-Bus round-trip is ~0.17ms,
+            # far cheaper than waiting for a GLib timer tick.
+            try:
+                self._remote.NotifyPointerMotionAbsolute(self._stream_path, ax, ay)
+            except Exception:
+                pass
+        else:
+            try:
+                self._input_queue.put_nowait(action)
+            except queue.Full:
+                pass
 
     def release_button(self):
-        self._remote.NotifyPointerButton(0x110, False)
+        try:
+            self._input_queue.put_nowait(0)
+        except queue.Full:
+            pass
 
     def stop(self):
+        self._dispatch_running = False
+        try:
+            self._input_queue.put_nowait(None)   # wake drain if blocked
+        except Exception:
+            pass
+        if self._dispatch_thread and self._dispatch_thread.is_alive():
+            self._dispatch_thread.join(timeout=1)
         try:
             if self._remote:
                 self._remote.Stop()

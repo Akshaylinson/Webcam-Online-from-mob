@@ -56,12 +56,17 @@ class StreamService : Service() {
         fun startWriter() {
             writer = thread(name = "droidcast-input") {
                 try {
-                    val out = input.getOutputStream()
+                    val out = input.getOutputStream().buffered(8192)
                     while (!input.isClosed) {
-                        out.write(touches.takeFirst().line.toByteArray())
+                        val touch = touches.takeFirst()
+                        out.write(touch.line.toByteArray())
+                        // Flush immediately on press/release so the host sees
+                        // button state without waiting for the next MOVE batch.
+                        if (touch.action != 2) out.flush()
+                        // Drain all pending MOVEs in one flush to avoid per-packet overhead.
+                        else if (touches.none { it.action != 2 }) out.flush()
                     }
                 } catch (_: InterruptedException) {
-                    // Session closed while waiting for a touch.
                 } catch (e: IOException) {
                     if (!input.isClosed) Log.w("Droidcast", "Touch connection ended", e)
                 } finally {
@@ -212,12 +217,7 @@ class StreamService : Service() {
         val session = current ?: return
         if (!session.input.isConnected || session.input.isClosed) return
         val queue = session.touches
-        if (action == 2) {
-            val last = queue.peekLast()
-            if (last?.action == 2) queue.removeLastOccurrence(last)
-        }
         if (!queue.offerLast(Touch(action, "$action,$x,$y,$width,$height\n")) && action != 2) {
-            // Closing the input connection releases any held button on the host.
             session.input.close()
             session.writer?.interrupt()
         }
