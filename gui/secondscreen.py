@@ -414,6 +414,7 @@ class InputReceiver:
         while self._running:
             try:
                 conn, _ = self._server_sock.accept()
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self._handle(conn)
             except socket.timeout:
                 continue
@@ -423,7 +424,7 @@ class InputReceiver:
     def _handle(self, conn: socket.socket):
         pressed = False
         try:
-            conn.settimeout(0.5)
+            conn.settimeout(0.05)
             buf = b""
             while self._running:
                 try:

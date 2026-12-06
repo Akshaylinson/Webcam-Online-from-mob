@@ -919,13 +919,20 @@ class SecondScreenTab(QWidget):
 
         self.res_combo = QComboBox()
         self.res_combo.addItems([
-            "1080x1920  (portrait phone)",
-            "1920x1080  (landscape / tablet)",
-            "1280x720   (landscape, lower load)",
-            "720x1280   (small phone)",
-            "1200x2000  (large tablet portrait)",
+            "1920x1080  (landscape — full HD)",
+            "1280x720   (landscape — lower load) ★ recommended",
+            "960x540    (landscape — large UI)",
+            "854x480    (landscape — very large UI)",
+            "1080x1920  (portrait — full HD)",
+            "720x1280   (portrait)",
+            "540x960    (portrait — large UI)",
+            "480x854    (portrait — very large UI)",
+            "1200x2000  (portrait — large tablet)",
         ])
-        self._resolutions = [(1080,1920),(1920,1080),(1280,720),(720,1280),(1200,2000)]
+        self._resolutions = [
+            (1920,1080),(1280,720),(960,540),(854,480),
+            (1080,1920),(720,1280),(540,960),(480,854),(1200,2000),
+        ]
 
         self.res_combo.setCurrentIndex(1)
 
