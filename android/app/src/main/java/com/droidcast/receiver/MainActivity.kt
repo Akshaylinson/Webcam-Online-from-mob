@@ -50,7 +50,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         goFullscreen()
         configureDisplay(intent)
         binding.root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitSurface() }
@@ -130,6 +129,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun updateStatus(newState: StreamService.State, msg: String) {
+        val awake = newState == StreamService.State.CONNECTING || newState == StreamService.State.CONNECTED
+        if (awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         state = newState
         binding.tvStatus.text = msg
         val playing = state == StreamService.State.CONNECTED

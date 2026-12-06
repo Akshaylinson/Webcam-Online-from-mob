@@ -23,6 +23,13 @@ def start_recording(serial: str, extra_args: list[str] = None) -> tuple[subproce
     return proc, str(filename)
 
 
+def start_scheduled_recording(serial: str, duration_sec: int) -> tuple[subprocess.Popen, str]:
+    """Record for a fixed duration (--time-limit). Returns (proc, path)."""
+    if duration_sec <= 0:
+        raise ValueError("Duration must be positive")
+    return start_recording(serial, extra_args=[f"--time-limit={duration_sec}"])
+
+
 def list_recordings() -> list[dict]:
     """Return all recordings with metadata."""
     files = sorted(recordings_dir().glob("*.mp4"), key=os.path.getmtime, reverse=True)

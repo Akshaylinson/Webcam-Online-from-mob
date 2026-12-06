@@ -6,20 +6,20 @@ from PyQt6.QtWidgets import (
     QPushButton, QLabel, QListWidget, QListWidgetItem, QTabWidget,
     QLineEdit, QFormLayout, QSpinBox, QCheckBox, QComboBox,
     QTextEdit, QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QFileDialog
+    QFileDialog, QDialog, QScrollArea, QSystemTrayIcon, QMenu
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, QProcess, pyqtSignal
-from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtGui import QFont, QColor, QPixmap, QIcon, QPalette, QAction
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gui.discovery import list_devices, connect_wifi, disconnect
+from gui.discovery import ADB, list_devices, connect_wifi, disconnect
 from gui.profiles import get_profile, save_profile, all_profiles, delete_profile
 from gui.processes import stop_process
 from gui import dashboard, recording, webcam, automation, secondscreen
 
 
-# ── Shared device list (refreshed every 3s, broadcast to all tabs) ───────────
+# ── Shared device list (broadcast to all tabs) ───────────
 
 class DiscoveryWorker(QThread):
     devices_found = pyqtSignal(list)
@@ -61,8 +61,28 @@ class DeviceCombo(QComboBox):
 
 # ── Devices Tab ──────────────────────────────────────────────────────────────
 
-class DevicesTab(QWidget):
+class VisibleRefreshTab(QWidget):
+    """Refresh immediately on display and poll only while the tab is visible."""
+
+    def set_visible_refresh(self, interval, refresh):
+        self._visible_timer = QTimer(self)
+        self._visible_timer.setInterval(interval)
+        self._visible_timer.timeout.connect(refresh)
+        self._refresh_visible = refresh
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_visible()
+        self._visible_timer.start()
+
+    def hideEvent(self, event):
+        self._visible_timer.stop()
+        super().hideEvent(event)
+
+
+class DevicesTab(VisibleRefreshTab):
     devices_updated = pyqtSignal(list)   # broadcast to other tabs
+    recording_saved = pyqtSignal(str)    # path of completed/started recording
 
     def __init__(self):
         super().__init__()
@@ -100,36 +120,91 @@ class DevicesTab(QWidget):
         self.btn_refresh    = QPushButton("⟳ Refresh")
         self.btn_mirror     = QPushButton("▶ Launch Mirror")
         self.btn_record     = QPushButton("⏺ Record Session")
+        self.btn_sched      = QPushButton("⏱ Scheduled Record")
         self.btn_disconnect = QPushButton("✕ Disconnect")
 
         self.btn_refresh.clicked.connect(self.refresh)
         self.btn_mirror.clicked.connect(self._toggle_mirror)
         self.btn_record.clicked.connect(self._toggle_record)
+        self.btn_sched.clicked.connect(self._toggle_scheduled)
         self.btn_disconnect.clicked.connect(self._disconnect)
 
-        for b in [self.btn_refresh, self.btn_mirror, self.btn_record, self.btn_disconnect]:
+        for b in [self.btn_refresh, self.btn_mirror, self.btn_record,
+                  self.btn_sched, self.btn_disconnect]:
             btn_row.addWidget(b)
         layout.addLayout(btn_row)
+
+        # Scheduled recording duration
+        sched_row = QHBoxLayout()
+        sched_row.addWidget(QLabel("Scheduled duration (sec):"))
+        self.sched_spin = QSpinBox()
+        self.sched_spin.setRange(5, 86400)
+        self.sched_spin.setValue(60)
+        self.sched_spin.setMinimumWidth(80)
+        sched_row.addWidget(self.sched_spin)
+        sched_row.addStretch()
+        layout.addLayout(sched_row)
 
         self.status_label = QLabel("")
         layout.addWidget(self.status_label)
 
         # active recording handles: {serial: (Popen, path)}
         self._recordings: dict[str, tuple] = {}
+        self._scheduled: dict[str, tuple] = {}  # {serial: (Popen, path)}
         self.device_list.currentItemChanged.connect(self._update_buttons)
         self._worker = None
 
-        self._timer = QTimer()
-        self._timer.timeout.connect(self.refresh)
-        self._timer.start(3000)
+        self.set_visible_refresh(3000, self._update_buttons)
+        self._closing = False
+        self._refresh_pending = False
+        self._tracker = QProcess(self)
+        self._tracker.readyReadStandardOutput.connect(self._device_change)
+        self._retry = QTimer(self)
+        self._retry.setSingleShot(True)
+        self._retry.setInterval(3000)
+        self._retry.timeout.connect(self._start_tracker)
+        self._tracker.finished.connect(self._tracker_stopped)
+        self._tracker.errorOccurred.connect(self._tracker_stopped)
+        self._start_tracker()
+
+    def _start_tracker(self):
+        self.refresh()
+        self._tracker.start(ADB, ["track-devices", "-l"])
+
+    def _tracker_stopped(self, *_):
+        if not self._closing:
+            self._retry.start()
+
+    def _device_change(self):
+        # The tracker can split or combine notifications. One fresh snapshot
+        # after the latest notification is sufficient for all tabs.
+        self._tracker.readAllStandardOutput()
         self.refresh()
 
+    def stop_discovery(self):
+        self._closing = True
+        self._retry.stop()
+        if self._tracker.state() != QProcess.ProcessState.NotRunning:
+            self._tracker.kill()
+            self._tracker.waitForFinished(1000)
+
     def refresh(self):
-        if self._worker and self._worker.isRunning():
+        if self._closing:
+            return
+        if self._worker is not None:
+            self._refresh_pending = True
             return
         self._worker = DiscoveryWorker()
         self._worker.devices_found.connect(self._populate)
+        self._worker.finished.connect(self._discovery_finished)
         self._worker.start()
+
+    def _discovery_finished(self):
+        self._worker.deleteLater()
+        self._worker = None
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self.refresh()
 
     def _populate(self, devices: list):
         current = self._selected_serial()
@@ -158,6 +233,9 @@ class DevicesTab(QWidget):
         item = self._recordings.get(serial)
         recording_now = item is not None and item[0].poll() is None
         self.btn_record.setText("⏹ Stop Recording" if recording_now else "⏺ Record Session")
+        sched = self._scheduled.get(serial)
+        sched_now = sched is not None and sched[0].poll() is None
+        self.btn_sched.setText("⏹ Stop Scheduled" if sched_now else "⏱ Scheduled Record")
 
     def _connect_wifi(self):
         ip = self.ip_input.text().strip()
@@ -207,11 +285,31 @@ class DevicesTab(QWidget):
             stop_process(proc)
             self.btn_record.setText("⏺ Record Session")
             self.status_label.setText(f"Recording saved: {path}")
+            self.recording_saved.emit(path)
         else:
             proc, path = recording.start_recording(serial)
             self._recordings[serial] = (proc, path)
             self.btn_record.setText("⏹ Stop Recording")
             self.status_label.setText(f"Recording → {path}")
+
+    def _toggle_scheduled(self):
+        serial = self._selected_serial()
+        if not serial:
+            self.status_label.setText("Select a device first")
+            return
+        if serial in self._scheduled and self._scheduled[serial][0].poll() is None:
+            proc, path = self._scheduled.pop(serial)
+            stop_process(proc)
+            self.btn_sched.setText("⏱ Scheduled Record")
+            self.status_label.setText(f"Scheduled recording stopped: {path}")
+            self.recording_saved.emit(path)
+        else:
+            duration = self.sched_spin.value()
+            proc, path = recording.start_scheduled_recording(serial, duration)
+            self._scheduled[serial] = (proc, path)
+            self.btn_sched.setText("⏹ Stop Scheduled")
+            self.status_label.setText(f"Scheduled {duration}s recording → {path}")
+            self.recording_saved.emit(path)
 
     def _disconnect(self):
         serial = self._selected_serial()
@@ -225,7 +323,7 @@ class DevicesTab(QWidget):
 
 # ── Dashboard Tab ────────────────────────────────────────────────────────────
 
-class DashboardTab(QWidget):
+class DashboardTab(VisibleRefreshTab):
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
@@ -245,10 +343,7 @@ class DashboardTab(QWidget):
         btn_row.addWidget(btn_stop_all)
         layout.addLayout(btn_row)
 
-        self._timer = QTimer()
-        self._timer.timeout.connect(self.refresh)
-        self._timer.start(2000)
-        self.refresh()
+        self.set_visible_refresh(2000, self.refresh)
 
     def refresh(self):
         sessions = dashboard.active_sessions()
@@ -396,6 +491,10 @@ class WebcamTab(QWidget):
         self.preview_combo = QComboBox()
         self.preview_combo.addItems(["No Preview (default)", "Show Preview Window"])
 
+        self.torch_check = QCheckBox("Enable torch while streaming")
+        self.torch_check.setChecked(False)
+        self.torch_check.setToolTip("Turns the camera flash/torch on when webcam starts, off when it stops")
+
         form.addRow("Device:", self.device_combo)
         form.addRow("v4l2 Sink:", self.v4l2_combo)
         form.addRow("Camera Facing:", self.camera_combo)
@@ -404,6 +503,7 @@ class WebcamTab(QWidget):
         form.addRow("Max Size (px):", self.size_combo)
         form.addRow("Bitrate:", self.bitrate_combo)
         form.addRow("Webcam Preview:", self.preview_combo)
+        form.addRow("Torch:", self.torch_check)
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
@@ -466,6 +566,10 @@ class WebcamTab(QWidget):
             self._proc = None
             self.btn_webcam.setText("▶ Start Webcam")
             self.status.setText("Webcam stopped")
+            # turn torch off when stopping
+            serial = self.device_combo.selected_serial()
+            if serial and self.torch_check.isChecked():
+                webcam.toggle_torch(serial, False)
         else:
             self._start()
             if self._proc:
@@ -487,6 +591,10 @@ class WebcamTab(QWidget):
             bitrate=self.bitrate_combo.currentText(),
             preview=preview,
         )
+        if self.torch_check.isChecked():
+            ok, msg = webcam.toggle_torch(serial, True)
+            if not ok:
+                self.log.append(f"Torch: {msg}")
         self.status.setText(
             f"Streaming → {self.v4l2_combo.currentText()}  "
             f"[codec={self.codec_combo.currentText()} "
@@ -505,15 +613,15 @@ class WebcamTab(QWidget):
 
 # ── Recordings Tab ───────────────────────────────────────────────────────────
 
-class RecordingsTab(QWidget):
+class RecordingsTab(VisibleRefreshTab):
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
 
         layout.addWidget(QLabel(f"Saved recordings in: {recording.RECORDINGS_DIR}"))
 
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["File", "Size (MB)", "Created"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["File", "Size (MB)", "Created", "Action"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table)
 
@@ -526,11 +634,7 @@ class RecordingsTab(QWidget):
         btn_row.addWidget(btn_open)
         layout.addLayout(btn_row)
 
-        # Auto-refresh every 5s so new recordings appear
-        self._timer = QTimer()
-        self._timer.timeout.connect(self.refresh)
-        self._timer.start(5000)
-        self.refresh()
+        self.set_visible_refresh(5000, self.refresh)
 
     def refresh(self):
         recs = recording.list_recordings()
@@ -539,6 +643,18 @@ class RecordingsTab(QWidget):
             self.table.setItem(row, 0, QTableWidgetItem(r["name"]))
             self.table.setItem(row, 1, QTableWidgetItem(str(r["size_mb"])))
             self.table.setItem(row, 2, QTableWidgetItem(r["created"]))
+            btn = QPushButton("▶ Play")
+            btn.clicked.connect(lambda _, p=r["path"]: self._play(p))
+            self.table.setCellWidget(row, 3, btn)
+
+    def _play(self, path: str):
+        # Try mpv first (better for video), fall back to xdg-open
+        for player in (["mpv", path], ["xdg-open", path]):
+            try:
+                subprocess.Popen(player, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except FileNotFoundError:
+                continue
 
     def _open_folder(self):
         import subprocess as sp
@@ -666,6 +782,32 @@ class AutomationTab(QWidget):
             self._log(f"Screenshot failed: {error}")
             return
         self._log(f"✅ Screenshot saved: {path}")
+        self._show_screenshot(path)
+
+    def _show_screenshot(self, path: str):
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Screenshot — {os.path.basename(path)}")
+        dlg.resize(540, 960)
+        layout = QVBoxLayout(dlg)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        img_label = QLabel()
+        img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pixmap = QPixmap(path)
+        if not pixmap.isNull():
+            img_label.setPixmap(pixmap.scaled(
+                520, 900,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            ))
+        else:
+            img_label.setText("Could not load image")
+        scroll.setWidget(img_label)
+        layout.addWidget(scroll)
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(dlg.accept)
+        layout.addWidget(btn_close)
+        dlg.exec()
 
     def _shell(self):
         s = self._serial()
@@ -744,6 +886,7 @@ class SecondScreenWorker(QThread):
 # ── Second Screen Tab ─────────────────────────────────────────────────────────
 
 class SecondScreenTab(QWidget):
+    verify_device = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -884,6 +1027,10 @@ class SecondScreenTab(QWidget):
         self._worker = None
         self._running = False
         self._stream_serial = None
+        self._verify_timer = QTimer(self)
+        self._verify_timer.setSingleShot(True)
+        self._verify_timer.setInterval(3000)
+        self._verify_timer.timeout.connect(self.verify_device.emit)
         self._missing_refreshes = 0
 
     def on_devices_updated(self, devices: list):
@@ -891,10 +1038,13 @@ class SecondScreenTab(QWidget):
         if not self._running:
             return
         if any(d["serial"] == self._stream_serial and d["state"] == "device" for d in devices):
+            self._verify_timer.stop()
             self._missing_refreshes = 0
-        else:
+        elif not self._verify_timer.isActive():
             self._missing_refreshes += 1
-            if self._missing_refreshes >= 2:
+            if self._missing_refreshes == 1:
+                self._verify_timer.start()
+            else:
                 self._log("Phone disconnected from ADB")
                 self._stop()
 
@@ -945,6 +1095,7 @@ class SecondScreenTab(QWidget):
             secondscreen.stop_second_screen()
             return
         self._running = True
+        self.verify_device.emit()
         self._health.start()
         self.btn_toggle.setText("⏹ Stop Second Screen")
         self._log(f"✅ {msg}")
@@ -960,6 +1111,7 @@ class SecondScreenTab(QWidget):
             self._stop()
 
     def _stop(self):
+        self._verify_timer.stop()
         self._health.stop()
         self._enable_settings(True)
         self._log("--- Stopping ---")
@@ -1029,9 +1181,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(860, 600)
 
         _icon_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "droidcast.png")
-        if os.path.exists(_icon_path):
-            from PyQt6.QtGui import QIcon
-            self.setWindowIcon(QIcon(_icon_path))
+        self._app_icon = QIcon(_icon_path) if os.path.exists(_icon_path) else QIcon()
+        self.setWindowIcon(self._app_icon)
 
         self.devices_tab   = DevicesTab()
         self.dashboard_tab = DashboardTab()
@@ -1042,10 +1193,12 @@ class MainWindow(QMainWindow):
         self.secondscreen_tab = SecondScreenTab()
 
         # Wire device discovery to all tabs that need a device dropdown
+        self.secondscreen_tab.verify_device.connect(self.devices_tab.refresh)
         self.devices_tab.devices_updated.connect(self.profiles_tab.on_devices_updated)
         self.devices_tab.devices_updated.connect(self.webcam_tab.on_devices_updated)
         self.devices_tab.devices_updated.connect(self.automation_tab.on_devices_updated)
         self.devices_tab.devices_updated.connect(self.secondscreen_tab.on_devices_updated)
+        self.devices_tab.recording_saved.connect(self._notify_recording)
 
         tabs = QTabWidget()
         tabs.addTab(self.devices_tab,      "📱 Devices")
@@ -1057,8 +1210,68 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.secondscreen_tab, "🖥 Second Screen")
         self.setCentralWidget(tabs)
 
+        # ── System tray ───────────────────────────────────────────────────
+        self._tray = QSystemTrayIcon(self._app_icon, self)
+        tray_menu = QMenu()
+        act_show  = QAction("Show", self)
+        act_theme = QAction("Switch to Dark Theme", self)
+        act_quit  = QAction("Quit", self)
+        act_show.triggered.connect(self.show)
+        act_theme.triggered.connect(lambda: self._toggle_theme(act_theme))
+        act_quit.triggered.connect(QApplication.instance().quit)
+        tray_menu.addAction(act_show)
+        tray_menu.addAction(act_theme)
+        tray_menu.addSeparator()
+        tray_menu.addAction(act_quit)
+        self._tray.setContextMenu(tray_menu)
+        self._tray.activated.connect(
+            lambda reason: self.show()
+            if reason == QSystemTrayIcon.ActivationReason.Trigger else None
+        )
+        self._tray.show()
+        self._dark_mode = False
+
+        # ── Menu bar theme toggle ─────────────────────────────────────────
+        view_menu = self.menuBar().addMenu("View")
+        self._theme_action = QAction("Switch to Dark Theme", self)
+        self._theme_action.triggered.connect(
+            lambda: self._toggle_theme(self._theme_action, act_theme)
+        )
+        view_menu.addAction(self._theme_action)
+
+    def _toggle_theme(self, *actions):
+        self._dark_mode = not self._dark_mode
+        app = QApplication.instance()
+        if self._dark_mode:
+            palette = QPalette()
+            palette.setColor(QPalette.ColorRole.Window,          QColor(30, 30, 30))
+            palette.setColor(QPalette.ColorRole.WindowText,      QColor(220, 220, 220))
+            palette.setColor(QPalette.ColorRole.Base,            QColor(20, 20, 20))
+            palette.setColor(QPalette.ColorRole.AlternateBase,   QColor(40, 40, 40))
+            palette.setColor(QPalette.ColorRole.Text,            QColor(220, 220, 220))
+            palette.setColor(QPalette.ColorRole.Button,          QColor(50, 50, 50))
+            palette.setColor(QPalette.ColorRole.ButtonText,      QColor(220, 220, 220))
+            palette.setColor(QPalette.ColorRole.Highlight,       QColor(0, 120, 215))
+            palette.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
+            app.setPalette(palette)
+            label = "Switch to Light Theme"
+        else:
+            app.setPalette(app.style().standardPalette())
+            label = "Switch to Dark Theme"
+        for action in actions:
+            action.setText(label)
+
+    def _notify_recording(self, path: str):
+        if self._tray.isSystemTrayAvailable():
+            self._tray.showMessage(
+                "Droidcast",
+                f"Recording: {os.path.basename(path)}",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000
+            )
+
     def closeEvent(self, event):
-        self.devices_tab._timer.stop()
+        self.devices_tab.stop_discovery()
         tab = self.secondscreen_tab
         workers = (self.devices_tab._worker, tab._worker)
         if (any(worker and worker.isRunning() for worker in workers) or

@@ -4,7 +4,11 @@ In Droidcast on Linux, select the phone in **Second Screen** and choose **Start 
 
 Open **Settings → Displays** in GNOME to see which edge the phone shares with your main display. Move the desktop pointer or drag a window across that edge. Touch the video on the phone to click or drag. Android **Back** opens the connection controls.
 
-The current sender uses a GNOME Mutter virtual monitor, captures its pixels and cursor through PipeWire, and sends H.264 frames through ADB. Touch input returns through the same Mutter session. The original design notes follow.
+The current sender uses a GNOME Mutter virtual monitor, captures its pixels and cursor through PipeWire, and sends H.264 frames through ADB. Touch input returns through the same Mutter session. The sender tries the GStreamer VA H.264 encoders when the driver exposes them and falls back to x264 if initialization fails. The Second Screen log shows the selected encoder. The receiver logs its selected AVC decoder under the Android log tag `Droidcast`.
+
+Still desktops retain their last picture. The sender briefly repeats a final picture to drain buffered decoders, then sends a compatibility frame about every three seconds of inactivity. Disconnecting the receiver leaves the GNOME display available for reconnect. The Android screen follows its normal timeout once the session ends. USB charging continues under the phone’s existing settings.
+
+The original design notes follow.
 
 ---
 

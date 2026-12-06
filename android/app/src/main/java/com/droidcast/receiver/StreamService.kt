@@ -21,6 +21,9 @@ import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.io.IOException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -35,6 +38,10 @@ class StreamService : Service() {
     var statusCallback: ((State, String) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
     private var current: Session? = null
+    // Release the previous codec before configuring another surface on reconnect.
+    private val streams = ThreadPoolExecutor(0, 1, 1, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>()) {
+        task -> Thread(task, "droidcast-stream")
+    }
 
     // Each worker owns its sockets and decoder. Late callbacks from a previous
     // surface or connection must never change the state of the current one.
@@ -51,8 +58,7 @@ class StreamService : Service() {
                 try {
                     val out = input.getOutputStream()
                     while (!input.isClosed) {
-                        val event = touches.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        if (event != null) out.write(event.line.toByteArray())
+                        out.write(touches.takeFirst().line.toByteArray())
                     }
                 } catch (_: InterruptedException) {
                     // Session closed while waiting for a touch.
@@ -85,7 +91,8 @@ class StreamService : Service() {
             .setContentTitle("Droidcast Second Screen")
             .setSmallIcon(android.R.drawable.ic_menu_view).build())
         statusCallback?.invoke(State.CONNECTING, "Waiting for desktop video…")
-        thread(name = "droidcast-stream") {
+        streams.execute {
+            if (session.video.isClosed) return@execute
             var codec: MediaCodec? = null
             try {
                 session.video.connect(InetSocketAddress("127.0.0.1", port), 3000)
@@ -128,7 +135,9 @@ class StreamService : Service() {
         val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
             !it.isEncoder && mime in it.supportedTypes
         }
-        for (info in candidates) {
+        val preferred = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            candidates.sortedByDescending { it.isHardwareAccelerated } else candidates
+        for (info in preferred) {
             val caps = info.getCapabilitiesForType(mime)
             if (!caps.videoCapabilities.isSizeSupported(width, height)) continue
             val format = MediaFormat.createVideoFormat(mime, width, height)
@@ -145,6 +154,7 @@ class StreamService : Service() {
                     codec = MediaCodec.createByCodecName(info.name)
                     codec.configure(format, surface, null, 0)
                     codec.start()
+                    Log.i("Droidcast", "Using AVC decoder ${info.name}, low latency=${lowLatency && attempt == 0}")
                     return codec
                 } catch (e: Exception) {
                     codec?.release()
@@ -165,7 +175,7 @@ class StreamService : Service() {
             val info = MediaCodec.BufferInfo()
             try {
                 while (rendering.get()) {
-                    val index = codec.dequeueOutputBuffer(info, 50_000)
+                    val index = codec.dequeueOutputBuffer(info, 250_000)
                     if (index >= 0) codec.releaseOutputBuffer(index, info.size > 0)
                 }
             } catch (e: Exception) {
@@ -174,7 +184,7 @@ class StreamService : Service() {
             }
         }
         try {
-            session.video.soTimeout = 10000
+            session.video.soTimeout = 30_000
             var frame = ByteArray(64 * 1024)
             while (!session.video.isClosed) {
                 val size = input.readInt()
@@ -209,6 +219,7 @@ class StreamService : Service() {
         if (!queue.offerLast(Touch(action, "$action,$x,$y,$width,$height\n")) && action != 2) {
             // Closing the input connection releases any held button on the host.
             session.input.close()
+            session.writer?.interrupt()
         }
     }
 
@@ -225,6 +236,7 @@ class StreamService : Service() {
 
     override fun onDestroy() {
         disconnect()
+        streams.shutdown()
         super.onDestroy()
     }
 

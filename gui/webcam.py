@@ -2,6 +2,22 @@ import subprocess
 from pathlib import Path
 
 SCRCPY = str(Path(__file__).parent.parent / "scrcpy")
+ADB    = str(Path(__file__).parent.parent / "adb")
+
+
+def toggle_torch(serial: str, on: bool) -> tuple[bool, str]:
+    """Turn the camera torch on or off via ADB."""
+    value = "1" if on else "0"
+    try:
+        result = subprocess.run(
+            [ADB, "-s", serial, "shell",
+             f"settings put system screen_brightness {value}; "
+             f"cmd camera set-torch-mode 0 {value}"],
+            capture_output=True, text=True, timeout=5
+        )
+        return result.returncode == 0, (result.stdout + result.stderr).strip()
+    except Exception as e:
+        return False, str(e)
 
 
 def list_v4l2_devices() -> list[str]:

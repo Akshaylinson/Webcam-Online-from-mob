@@ -1,40 +1,29 @@
-Feature Ideas to Build This Into a Product
-Since you want to go from a CLI tool to a full product, here's what makes sense:
+# Roadmap
 
-Core UX (wrap the CLI)
+## ✅ Completed
 
-GUI launcher (Electron/Tauri/PyQt) — device picker, one-click connect, no terminal needed
+| Feature | Where |
+|---|---|
+| GUI launcher — device picker, one-click connect, no terminal | `gui/launcher.py` |
+| Auto device discovery over USB and WiFi | `gui/discovery.py` |
+| Connection profiles (save device settings per phone) | `gui/profiles.py` |
+| Multi-device dashboard | `gui/dashboard.py` |
+| Session recording with timestamps | `gui/recording.py` |
+| Scheduled screen recording (fixed duration via `--time-limit`) | `gui/recording.py` |
+| Recording playback (▶ Play button in Recordings tab) | `gui/launcher.py` |
+| Phone as webcam (`--video-source=camera` + `--v4l2-sink`) | `gui/webcam.py` |
+| Camera torch toggle while webcam streams | `gui/webcam.py` |
+| Camera facing selection (front / back) | `gui/webcam.py` |
+| App testing automation hooks (screenshot, shell, APK install) | `gui/automation.py` |
+| Inline screenshot viewer popup | `gui/launcher.py` |
+| Second Screen — GNOME virtual monitor streamed to phone | `gui/secondscreen.py` |
+| System tray with balloon notifications | `gui/launcher.py` |
+| Dark / Light theme toggle | `gui/launcher.py` |
 
-Auto device discovery over USB and WiFi
+## 🔲 Planned
 
-Connection profiles (save device settings per phone)
-
-Productivity features
-
-Multi-device dashboard — mirror and control multiple phones simultaneously
-
-Session recording with timestamps and annotations
-
-Scheduled screen recording
-
-Camera-specific features (since you mentioned mobile camera)
-
-Use phone as a webcam (--video-source=camera + --v4l2-sink) — plug into OBS, Zoom, etc.
-
-Camera switching (front/back) from desktop
-
-Camera torch toggle from UI
-
-Remote/cloud features
-
-Relay server so you can connect to your phone outside your home network (like a self-hosted ngrok for ADB)
-
-Web-based viewer (stream via WebRTC to a browser)
-
-Developer/enterprise angle
-
-App testing automation hooks
-
-Screenshot + screen record API
-
-Device farm management UI
+- **Relay server** — self-hosted ADB-over-internet tunnel so you can connect to your phone outside your home network
+- **WebRTC viewer** — stream scrcpy output to a browser tab, no app needed on the viewer side
+- **Device farm management UI** — batch ADB commands across multiple connected devices simultaneously
+- **ADB wireless pairing (Android 11+)** — `adb pair` with pairing code input, no USB needed for first-time setup
+- **Profile auto-apply on connect** — when a known device connects, auto-launch mirror with its saved profile

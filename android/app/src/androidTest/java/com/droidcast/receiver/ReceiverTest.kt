@@ -3,6 +3,7 @@ package com.droidcast.receiver
 import android.content.Intent
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.WindowManager
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -10,6 +11,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.io.DataOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -51,7 +53,11 @@ class ReceiverTest {
                                 SystemClock.sleep(20)
                             }
                             assertTrue("First frame should render with the socket idle", playing)
+                            // Exceed the old read timeout while no new access units arrive.
+                            SystemClock.sleep(11_000)
                             instrument.runOnMainSync {
+                                assertTrue(activity.window.attributes.flags and
+                                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
                                 val surface = activity.findViewById<View>(R.id.surfaceView)
                                 val start = SystemClock.uptimeMillis()
                                 for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP)) {
@@ -64,6 +70,13 @@ class ReceiverTest {
                             touches.soTimeout = 2000
                             val lines = touches.getInputStream().bufferedReader()
                             assertEquals(listOf("1", "2", "0"), List(3) { lines.readLine().substringBefore(',') })
+                            instrument.runOnMainSync {
+                                activity.findViewById<Button>(R.id.btnConnect).performClick()
+                                assertFalse(activity.window.attributes.flags and
+                                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
+                            }
+                            stream.soTimeout = 2000
+                            assertEquals(-1, stream.getInputStream().read())
                         }
                     }
                 }

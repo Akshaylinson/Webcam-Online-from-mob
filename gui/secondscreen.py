@@ -18,6 +18,8 @@ APK_PATH   = str(Path(__file__).parent.parent / "android" / "app" / "build" /
 PACKAGE    = "com.droidcast.receiver"
 VIDEO_PORT = 9765
 INPUT_PORT = 9766
+IDLE_FRAME_SECONDS = 3
+DECODER_DRAIN_SECONDS = 0.15
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -31,7 +33,7 @@ def check_dependencies() -> dict[str, bool]:
     except (ImportError, ValueError):
         return {"GStreamer Python bindings": False}
     return {name: Gst.ElementFactory.find(name) is not None
-            for name in ("pipewiresrc", "queue", "videoconvert", "x264enc", "appsink")}
+            for name in ("pipewiresrc", "appsrc", "videoconvert", "x264enc", "appsink")}
 
 
 def _adb(args: list[str], serial: str = "", timeout: int = 15) -> tuple[int, str]:
@@ -175,11 +177,100 @@ class H264Server:
         self._server_sock = None
         self._pipeline = None
         self._clients = {}
+        self._latest = None
+        self._capture_caps = None
+        self._priming = False
+        self._settle_until = 0.0
         self._lock = threading.Lock()
         self._running = False
         self.error = None
         self._reader = None
         self._acceptor = None
+
+    def _push_picture(self, gst):
+        # Caller holds _lock. Keep the PipeWire buffer alive while the encoder
+        # uses its memory. Give a replay a new running timestamp without copying pixels.
+        raw = self._latest.get_buffer()
+        buf = raw.copy_region(gst.BufferCopyFlags.MEMORY | gst.BufferCopyFlags.META,
+                              0, raw.get_size())
+        buf.add_parent_buffer_meta(raw)
+        buf.duration = gst.SECOND // self.fps
+        return self._source.emit("push-buffer", buf)
+
+    def _capture_picture(self, sink, gst):
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return gst.FlowReturn.EOS
+        with self._lock:
+            caps = sample.get_caps()
+            if self._capture_caps != caps:
+                self._capture_caps = caps
+                # Variable capture cadence, fixed codec timing. This lets the
+                # codec emit the first picture without waiting for a second one.
+                raw_format = caps.get_structure(0).copy()
+                raw_format.remove_field("framerate")
+                raw_format.remove_field("max-framerate")
+                timing = gst.Caps.new_empty()
+                timing.append_structure(raw_format)
+                rate = gst.Caps.from_string(f"video/x-raw,framerate={self.fps}/1")
+                self._source.set_property("caps", timing.intersect(rate))
+            self._latest = sample
+            if self._priming or self._clients:
+                self._settle_until = time.monotonic() + DECODER_DRAIN_SECONDS
+                return self._push_picture(gst)
+        return gst.FlowReturn.OK
+
+    def _start_encoder(self, gst):
+        for encoder in ("vah264lpenc", "vah264enc", "x264enc"):
+            hardware = encoder != "x264enc"
+            if hardware and (not gst.ElementFactory.find(encoder) or
+                             not gst.ElementFactory.find("h264parse")):
+                continue
+            fmt = "NV12" if hardware else "I420"
+            if hardware:
+                options = "target-usage=7 ref-frames=1 b-frames=0 cabac=false dct8x8=false rate-control=cbr"
+            else:
+                options = "speed-preset=ultrafast tune=zerolatency"
+            # Repeat SPS/PPS on hardware IDRs so a viewer can join midstream.
+            parser = "! h264parse config-interval=-1 " if hardware else ""
+            pipeline = None
+            try:
+                pipeline = gst.parse_launch(
+                    f"pipewiresrc path={self.node_id} do-timestamp=true keepalive-time=0 "
+                    f"! video/x-raw,width={self.width},height={self.height},framerate=0/1,"
+                    f"max-framerate={self.fps}/1 "
+                    "! appsink name=capture emit-signals=true sync=false async=false enable-last-sample=false "
+                    "appsrc name=pictures is-live=true format=time do-timestamp=true "
+                    "max-buffers=1 max-bytes=0 leaky-type=downstream "
+                    f"! videoconvert ! video/x-raw,format={fmt} ! {encoder} name=encoder "
+                    f"bitrate={self.bitrate_kbps} key-int-max={self.fps} {options} "
+                    f"{parser}! video/x-h264,profile=(string){{baseline,constrained-baseline}},"
+                    "stream-format=byte-stream,alignment=au "
+                    "! appsink name=video sync=false max-buffers=2")
+                self._capture_caps = None
+                self._source = pipeline.get_by_name("pictures")
+                capture = pipeline.get_by_name("capture")
+                capture.connect("new-sample", self._capture_picture, gst)
+                capture.connect("eos", lambda _, source: source.emit("end-of-stream"), self._source)
+                self._priming = True
+                pipeline.set_state(gst.State.PLAYING)
+                sink = pipeline.get_by_name("video")
+                if sink.emit("try-pull-sample", 5 * gst.SECOND) is None:
+                    error = pipeline.get_bus().pop_filtered(gst.MessageType.ERROR)
+                    raise RuntimeError(error.parse_error()[0].message if error else
+                                       "Timed out waiting for the first virtual monitor frame")
+                self._priming = False
+                self._pipeline = pipeline
+                self.encoder_name = encoder
+                return sink
+            except Exception as error:
+                if pipeline is not None:
+                    pipeline.set_state(gst.State.NULL)
+                self._latest = self._source = None
+                self._priming = False
+                if not hardware:
+                    raise
+                logging.warning("Could not start %s: %s. Trying next encoder.", encoder, error)
 
     def start(self) -> tuple[bool, str]:
         try:
@@ -189,24 +280,7 @@ class H264Server:
             Gst.init(None)
             self._server_sock = socket.create_server(("127.0.0.1", VIDEO_PORT))
             self._server_sock.settimeout(0.5)
-            # Mutter negotiates the virtual monitor size with PipeWire. Its source
-            # is variable-rate, including long periods showing a static desktop.
-            self._pipeline = Gst.parse_launch(
-                f"pipewiresrc path={self.node_id} do-timestamp=true keepalive-time=100 "
-                f"! video/x-raw,width={self.width},height={self.height},framerate=0/1,"
-                f"max-framerate={self.fps}/1 "
-                "! queue leaky=downstream max-size-buffers=1 max-size-time=0 max-size-bytes=0 "
-                f"! videoconvert ! video/x-raw,format=I420 ! x264enc name=encoder bitrate={self.bitrate_kbps} "
-                f"speed-preset=ultrafast tune=zerolatency key-int-max={self.fps} "
-                "! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au "
-                "! appsink name=video sync=false max-buffers=2")
-            self._pipeline.set_state(Gst.State.PLAYING)
-            sink = self._pipeline.get_by_name("video")
-            sample = sink.emit("try-pull-sample", 5 * Gst.SECOND)
-            if sample is None:
-                error = self._pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR)
-                raise RuntimeError(error.parse_error()[0].message if error else
-                                   "Timed out waiting for the first virtual monitor frame")
+            sink = self._start_encoder(Gst)
             self._running = True
             self._acceptor = threading.Thread(target=self._accept_loop, args=(Gst,), daemon=True)
             self._reader = threading.Thread(target=self._read_gst, args=(sink, Gst), daemon=True)
@@ -228,21 +302,41 @@ class H264Server:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(1)
             with self._lock:
+                if not self._running:
+                    conn.close()
+                    break
                 self._clients[conn] = False  # wait for a keyframe with SPS/PPS
             request = gst.Structure.new_from_string(
                 "GstForceKeyUnit, running-time=(guint64)18446744073709551615, "
                 "all-headers=(boolean)true, count=(uint)0")
             self._pipeline.get_by_name("encoder").get_static_pad("src").send_event(
                 gst.Event.new_custom(gst.EventType.CUSTOM_UPSTREAM, request))
+            with self._lock:
+                if self._latest is not None:
+                    self._settle_until = time.monotonic() + DECODER_DRAIN_SECONDS
+                    self._push_picture(gst)
 
     def _read_gst(self, sink, gst):
         while self._running:
-            sample = sink.emit("try-pull-sample", gst.SECOND)
+            # Some Android decoders buffer a few pictures. Flush the last visual
+            # change through those decoders before switching to sparse keepalives.
+            settling = time.monotonic() < self._settle_until
+            timeout = IDLE_FRAME_SECONDS * gst.SECOND
+            if settling:
+                timeout = max(gst.SECOND // self.fps, 30 * gst.MSECOND)
+            sample = sink.emit("try-pull-sample", timeout)
             if sample is None:
+                if not self._running:
+                    break
                 msg = self._pipeline.get_bus().pop_filtered(gst.MessageType.ERROR)
                 if sink.get_property("eos") or msg:
                     self.error = msg.parse_error()[0].message if msg else "Desktop capture ended"
                     break
+                # Existing receivers expect video within ten seconds. A sparse
+                # key/P frame also detects dead peers on a completely still desktop.
+                with self._lock:
+                    if self._clients and self._latest is not None:
+                        self._push_picture(gst)
                 continue
             buf = sample.get_buffer()
             keyframe = not buf.has_flags(gst.BufferFlags.DELTA_UNIT)
@@ -259,7 +353,8 @@ class H264Server:
                     conn.sendall(packet)
                     if not started:
                         with self._lock:
-                            self._clients[conn] = True
+                            if conn in self._clients:
+                                self._clients[conn] = True
                 except OSError:
                     with self._lock:
                         self._clients.pop(conn, None)
@@ -277,15 +372,17 @@ class H264Server:
         self._running = False
         if self._server_sock:
             self._server_sock.close()
+        self._close_clients()
+        if self._pipeline:
+            from gi.repository import Gst
+            self._pipeline.set_state(Gst.State.NULL)
         if self._acceptor:
             self._acceptor.join()
         if self._reader:
             self._reader.join()
         self._close_clients()
-        if self._pipeline:
-            from gi.repository import Gst
-            self._pipeline.set_state(Gst.State.NULL)
-            self._pipeline = None
+        self._pipeline = None
+        self._source = self._latest = None
 
 
 # ── Touch input receiver ──────────────────────────────────────────────────────
@@ -436,7 +533,7 @@ def start_second_screen(
         return False, f"Could not open receiver: {msg}"
 
     return True, (
-        f"✅ Virtual monitor ready ({width}x{height}) — "
+        f"✅ Virtual monitor ready ({width}x{height}, {_server.encoder_name}) — "
         f"drag any window onto it. Phone shows that monitor."
     )
 
